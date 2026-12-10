@@ -51,10 +51,10 @@ DEFAULT_CONFIG = {
     "port": 8199,
     "host": "127.0.0.1",
     "python": "",
-    # 默认留空 = 用插件内 _ext 的代码；只有想强制用某份 SimpAI 副本时才填
+    # 默认留空 = 只用插件内 _ext 的代码
     "simpai_root": "",
     "vnccs_root": "",
-    # 留空 = 自动探测（插件内 models → Forge models → 装过 SimpAI 的 SimpleModels）
+    # 留空 = 自动探测（插件内 arkv/models → Forge models）
     "models_root": "",
     # HuggingFace 镜像，国内直连 huggingface.co 多数不通
     "hf_endpoint": "https://hf-mirror.com",

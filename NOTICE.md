@@ -99,8 +99,11 @@ Pose Studio（3D 白模摆姿势）这一块移植自下列项目，**相关源�
 | 权重 | 出处 | 说明 |
 | --- | --- | --- |
 | SAM 3D Body（`sam3dbody/`） | HuggingFace `jetjodh/sam-3d-body-dinov3` | 参考图 → 3D 人体姿势，许可以上游仓库为准 |
-| BiRefNet-lite | ModelScope `windecay/SimpAI_dev`（源自 ZhengPeng7/BiRefNet） | 人体抠图，许可以上游仓库为准 |
+| BiRefNet-lite | HuggingFace `ZhengPeng7/BiRefNet_lite`（搬运镜像 `longxianshen/anima-role-ref-kv-models`） | 人体抠图，许可以上游仓库为准 |
 | DWPose（`yolox_l.onnx`、`dw-ll_ucoco_384_bs5.torchscript.pt`） | HuggingFace `yzd-v/DWPose`、`hr16/DWPose-TorchScript-BatchSize5` | OpenPose 兜底链路，可选，许可以上游仓库为准 |
+
+所有文件统一有自建镜像 `longxianshen/anima-role-ref-kv-models`（公开，仅搬运，
+版权归各原作者），插件默认先取镜像、失败再回原作者仓库。
 
 ### 7. 图片导入推理链（`arkv/_ext/`）
 

@@ -47,10 +47,22 @@ models/
 
 ## 二、下载链接
 
-### SAM 3D Body（HuggingFace）
+插件优先从自建镜像仓库 `longxianshen/anima-role-ref-kv-models` 取，取不到再回退到各组件原作者仓库。
+镜像仓库的目录结构与本文第一节完全一致，因此单个文件也可以直接用相对路径拼出来。
 
 国内直连 `huggingface.co` 经常不通，插件默认走镜像 `https://hf-mirror.com`。
 把下面链接里的 `{EP}` 换成镜像或原站即可：
+
+### 自建镜像（首选）
+
+`{EP}/longxianshen/anima-role-ref-kv-models/resolve/main/<第一节里的相对路径>`
+
+例如 `{EP}/longxianshen/anima-role-ref-kv-models/resolve/main/sam3dbody/model.ckpt`
+
+公开仓库地址：https://huggingface.co/longxianshen/anima-role-ref-kv-models
+（346 个文件 / 约 3.4 GB，搬运自各组件原作者仓库，版权归原作者）
+
+### SAM 3D Body（原作者）
 
 | 文件 | 链接 |
 | --- | --- |
@@ -60,21 +72,24 @@ models/
 
 `{EP}` = `https://hf-mirror.com`（默认）或 `https://huggingface.co`
 
-### DWPose（HuggingFace，可选）
+### DWPose（原作者，可选）
 
 | 文件 | 链接 |
 | --- | --- |
 | `yolox_l.onnx` | `{EP}/yzd-v/DWPose/resolve/main/yolox_l.onnx` |
 | `dw-ll_ucoco_384_bs5.torchscript.pt` | `{EP}/hr16/DWPose-TorchScript-BatchSize5/resolve/main/dw-ll_ucoco_384_bs5.torchscript.pt` |
 
-### BiRefNet lite（ModelScope，国内直连）
+### BiRefNet lite
+
+镜像里四个文件齐全；原作者 `ZhengPeng7/BiRefNet_lite` 只有同名平铺的前三个，`BiRefNet_config.py` 是
+VNCCS 侧的适配代码，仅镜像提供。
 
 | 文件 | 链接 |
 | --- | --- |
-| `model.safetensors` | `https://www.modelscope.cn/models/windecay/SimpAI_dev/resolve/master/SimpleModels/birefnet/BiRefNet_lite/model.safetensors` |
-| `config.json` | `https://www.modelscope.cn/models/windecay/SimpAI_dev/resolve/master/SimpleModels/birefnet/BiRefNet_lite/config.json` |
-| `birefnet.py` | `https://www.modelscope.cn/models/windecay/SimpAI_dev/resolve/master/SimpleModels/birefnet/BiRefNet_lite/birefnet.py` |
-| `BiRefNet_config.py` | `https://www.modelscope.cn/models/windecay/SimpAI_dev/resolve/master/SimpleModels/birefnet/BiRefNet_lite/BiRefNet_config.py` |
+| `model.safetensors` | `{EP}/longxianshen/anima-role-ref-kv-models/resolve/main/birefnet/BiRefNet_lite/model.safetensors` |
+| `config.json` | 同上，换文件名 |
+| `birefnet.py` | 同上，换文件名 |
+| `BiRefNet_config.py` | 同上，换文件名 |
 
 ---
 
@@ -86,6 +101,7 @@ models/
   `phase`（downloading / ready / error）、`percent`、`current`、`speed_bps`
 - 前端点「导入」时如果撞上正在下载，会显示进度条并等它下完，然后自动继续解析
 - 下载源在 `sam3d_config.json` 的 `hf_endpoint` 里改，默认 `https://hf-mirror.com`
+- 单个文件先试自建镜像，镜像不通或校验失败会自动回退到原作者仓库，两个都失败才算这次下载失败
 
 ---
 

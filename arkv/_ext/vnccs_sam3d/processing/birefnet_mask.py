@@ -17,9 +17,31 @@ import folder_paths
 
 from .. import progress
 
-_MODEL_SOURCE = "ModelScope windecay/SimpAI_dev SimpleModels/birefnet/BiRefNet_lite"
-_MODEL_BASE_URL = "https://www.modelscope.cn/models/windecay/SimpAI_dev/resolve/master/SimpleModels/birefnet/BiRefNet_lite"
-_MODEL_DIR = os.path.join(folder_paths.models_dir, "birefnet", "BiRefNet_lite")
+_MODEL_SOURCE = (
+    "HuggingFace longxianshen/anima-role-ref-kv-models（自建镜像）"
+    " → ZhengPeng7/BiRefNet_lite（原作者）"
+)
+# 镜像仓库内布局是 birefnet/BiRefNet_lite/<file>，四个文件齐全
+_MIRROR_BASE_URL = (
+    "https://hf-mirror.com/longxianshen/anima-role-ref-kv-models"
+    "/resolve/main/birefnet/BiRefNet_lite"
+)
+# 原作者仓库只有同名平铺的文件，用作兜底
+_UPSTREAM_BASE_URL = "https://hf-mirror.com/ZhengPeng7/BiRefNet_lite/resolve/main"
+_MODEL_BASE_URLS = (_MIRROR_BASE_URL, _UPSTREAM_BASE_URL)
+
+
+def _resolve_model_dir():
+    """优先用插件自带的 arkv/models，其次 Forge 标准 models 目录。"""
+    here = os.path.dirname(os.path.abspath(__file__))          # .../arkv/_ext/vnccs_sam3d/processing
+    arkv = os.path.dirname(os.path.dirname(os.path.dirname(here)))  # .../arkv
+    plugin_dir = os.path.join(arkv, "models", "birefnet", "BiRefNet_lite")
+    if os.path.isdir(plugin_dir) or not os.path.isdir(folder_paths.models_dir):
+        return plugin_dir
+    return os.path.join(folder_paths.models_dir, "birefnet", "BiRefNet_lite")
+
+
+_MODEL_DIR = _resolve_model_dir()
 _MODEL_FILES = (
     ("BiRefNet_config.py", 298, "e7b8c2a74f6cea6a59553d517f71d47f2c1d90e670a13416af17c25fe2f3dc52"),
     ("birefnet.py", 92134, "af8568b5be406bf4d2a68a7ed6d72e40f73b37a1fb6fc9ebd71b5b3cbcd069c9"),
@@ -51,7 +73,6 @@ def _snapshot_complete():
 
 
 def _download_model_file(rel_path, expected_size, expected_sha256):
-    url = f"{_MODEL_BASE_URL}/{rel_path}"
     final_path = os.path.join(_MODEL_DIR, rel_path)
     partial_path = final_path + ".partial"
     os.makedirs(os.path.dirname(final_path), exist_ok=True)
@@ -62,30 +83,46 @@ def _download_model_file(rel_path, expected_size, expected_sha256):
     if os.path.exists(partial_path):
         os.remove(partial_path)
 
-    response = requests.get(url, stream=True, timeout=(30, 120))
-    response.raise_for_status()
-    with open(partial_path, "wb") as file:
-        for chunk in response.iter_content(1024 * 1024):
-            if chunk:
-                file.write(chunk)
+    last_error = None
+    for base_url in _MODEL_BASE_URLS:
+        # 镜像按 rel_path 原样取；原作者仓库是平铺的，只取文件名
+        candidate = rel_path if base_url == _MIRROR_BASE_URL else os.path.basename(rel_path)
+        url = f"{base_url}/{candidate}"
+        try:
+            response = requests.get(url, stream=True, timeout=(30, 120))
+            response.raise_for_status()
+            with open(partial_path, "wb") as file:
+                for chunk in response.iter_content(1024 * 1024):
+                    if chunk:
+                        file.write(chunk)
 
-    downloaded_size = os.path.getsize(partial_path)
-    if downloaded_size != int(expected_size):
-        os.remove(partial_path)
-        raise RuntimeError(
-            f"[SAM3DBody] BiRefNet file size mismatch for {rel_path}: "
-            f"expected {expected_size}, got {downloaded_size}"
-        )
+            downloaded_size = os.path.getsize(partial_path)
+            if downloaded_size != int(expected_size):
+                os.remove(partial_path)
+                raise RuntimeError(
+                    f"[SAM3DBody] BiRefNet file size mismatch for {rel_path}: "
+                    f"expected {expected_size}, got {downloaded_size}"
+                )
 
-    downloaded_sha256 = _calculate_sha256(partial_path)
-    if downloaded_sha256.lower() != expected_sha256.lower():
-        os.remove(partial_path)
-        raise RuntimeError(
-            f"[SAM3DBody] BiRefNet SHA256 mismatch for {rel_path}: "
-            f"expected {expected_sha256}, got {downloaded_sha256}"
-        )
+            downloaded_sha256 = _calculate_sha256(partial_path)
+            if downloaded_sha256.lower() != expected_sha256.lower():
+                os.remove(partial_path)
+                raise RuntimeError(
+                    f"[SAM3DBody] BiRefNet SHA256 mismatch for {rel_path}: "
+                    f"expected {expected_sha256}, got {downloaded_sha256}"
+                )
 
-    os.replace(partial_path, final_path)
+            os.replace(partial_path, final_path)
+            print(f"[SAM3DBody] BiRefNet 已获取 {rel_path} ← {base_url}", flush=True)
+            return
+        except Exception as exc:
+            last_error = exc
+            print(f"[SAM3DBody] BiRefNet 源不可用 {url}（{type(exc).__name__}: {exc}），换下一个",
+                  flush=True)
+            if os.path.exists(partial_path):
+                os.remove(partial_path)
+
+    raise last_error
 
 
 def _ensure_snapshot():

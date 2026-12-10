@@ -3,13 +3,11 @@
 
 插件不随包分发权重（SAM 3D Body 约 2.7 GB），所以分三步走：
 
-1. 先在本机几个常见位置找，找到就直接用 —— 已经装过 SimpAI 的用户零配置；
+1. 先在本机几个常见位置找（插件内 arkv/models 优先），找到就直接用；
 2. 找不到就按下面的清单自动下到 ``<插件>/arkv/models``，默认走 hf-mirror；
 3. 已经手动放好的文件不会被覆盖，只补缺的那几个。
 
-清单里的来源分两种：
-    hf  → HuggingFace（可换镜像端点）
-    ms  → ModelScope（国内直连，走 windecay/SimpAI_dev 上的 SimpleModels 镜像）
+每个文件都是「自建镜像优先、原作者兜底」两条地址，前一条失败自动换后一条。
 """
 from __future__ import annotations
 
@@ -31,8 +29,11 @@ PLUGIN_DIR = os.path.dirname(HERE)
 HF_SAM3D = "jetjodh/sam-3d-body-dinov3"
 HF_YOLOX = "yzd-v/DWPose"
 HF_DWPOSE_TS = "hr16/DWPose-TorchScript-BatchSize5"
-MS_REPO = "windecay/SimpAI_dev"
-MS_ROOT = "SimpleModels"
+HF_BIREF = "ZhengPeng7/BiRefNet_lite"
+
+# 自建镜像仓库（非原作者，只做搬运）。仓库内布局与 models_root 完全一致，
+# 所以直接用文件相对路径拼 URL。优先走它，失败再回退到上面的原作者源。
+HF_MIRROR = "longxianshen/anima-role-ref-kv-models"
 
 # 每个文件: (相对 models_root 的路径, 来源, repo, 仓库内路径, 期望字节数)
 # 期望大小用于判断半截文件；写 0 表示不做大小校验。
@@ -52,14 +53,14 @@ COMPONENTS = OrderedDict([
         "required": True,
         "bytes": 177727234,
         "files": [
-            ("birefnet/BiRefNet_lite/model.safetensors", "ms", MS_REPO,
-             "birefnet/BiRefNet_lite/model.safetensors", 177634392),
-            ("birefnet/BiRefNet_lite/config.json", "ms", MS_REPO,
-             "birefnet/BiRefNet_lite/config.json", 410),
-            ("birefnet/BiRefNet_lite/birefnet.py", "ms", MS_REPO,
-             "birefnet/BiRefNet_lite/birefnet.py", 92134),
-            ("birefnet/BiRefNet_lite/BiRefNet_config.py", "ms", MS_REPO,
-             "birefnet/BiRefNet_lite/BiRefNet_config.py", 298),
+            ("birefnet/BiRefNet_lite/model.safetensors", "hf", HF_BIREF,
+             "model.safetensors", 177634392),
+            ("birefnet/BiRefNet_lite/config.json", "hf", HF_BIREF,
+             "config.json", 410),
+            ("birefnet/BiRefNet_lite/birefnet.py", "hf", HF_BIREF,
+             "birefnet.py", 92134),
+            ("birefnet/BiRefNet_lite/BiRefNet_config.py", "hf", HF_BIREF,
+             "BiRefNet_config.py", 298),
         ],
     }),
     ("dwpose", {
@@ -75,7 +76,6 @@ COMPONENTS = OrderedDict([
 ])
 
 DEFAULT_HF_ENDPOINT = "https://hf-mirror.com"
-MS_ENDPOINT = "https://www.modelscope.cn/models"
 
 _STATE_LOCK = threading.RLock()
 _STATE = {
@@ -126,9 +126,18 @@ def _size_ok(path: str, expected: int) -> bool:
 
 
 def _url_for(source: str, repo: str, repo_path: str, endpoint: str) -> str:
-    if source == "ms":
-        return f"{MS_ENDPOINT}/{repo}/resolve/master/{MS_ROOT}/{repo_path}"
     return f"{endpoint.rstrip('/')}/{repo}/resolve/main/{repo_path}"
+
+
+def _candidate_urls(rel: str, src: str, repo: str, rpath: str, endpoint: str) -> list:
+    """按优先级返回下载地址：自建镜像在前，原作者源兜底。"""
+    urls = []
+    if HF_MIRROR:
+        urls.append(_url_for("hf", HF_MIRROR, rel, endpoint))
+    primary = _url_for(src, repo, rpath, endpoint)
+    if primary not in urls:
+        urls.append(primary)
+    return urls
 
 
 # ---------------------------------------------------------------- 检查
@@ -270,7 +279,7 @@ def ensure(models_root: str = "", hf_endpoint: str = "", on_progress=None, only=
     try:
         for key, rel, src, repo, rpath, expected in todo:
             dest = os.path.join(root, rel)
-            url = _url_for(src, repo, rpath, endpoint)
+            urls = _candidate_urls(rel, src, repo, rpath, endpoint)
             _set(current=rel)
             print(f"[arkv-models] 下载 {rel}", flush=True)
 
@@ -291,7 +300,15 @@ def ensure(models_root: str = "", hf_endpoint: str = "", on_progress=None, only=
                 if on_progress:
                     on_progress(key, rel, cur, total)
 
-            _download_file(session, url, dest, expected, on_chunk)
+            for idx, url in enumerate(urls, 1):
+                try:
+                    _download_file(session, url, dest, expected, on_chunk)
+                    break
+                except Exception as exc:
+                    if idx >= len(urls):
+                        raise
+                    print(f"[arkv-models] 源 {idx}/{len(urls)} 失败（{type(exc).__name__}: {exc}），"
+                          f"换下一个源", flush=True)
             done += max(expected, 0)
 
         info = inspect(root)
@@ -322,10 +339,12 @@ def download_links(models_root: str = "", hf_endpoint: str = "") -> list:
     out = []
     for key, spec in COMPONENTS.items():
         for rel, src, repo, rpath, expected in spec["files"]:
+            urls = _candidate_urls(rel, src, repo, rpath, endpoint)
             out.append({
                 "component": key,
                 "path": os.path.join(root, rel),
-                "url": _url_for(src, repo, rpath, endpoint),
+                "url": urls[0],
+                "fallback_url": urls[1] if len(urls) > 1 else "",
                 "bytes": max(expected, 0),
             })
     return out
