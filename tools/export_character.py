@@ -1,7 +1,13 @@
 # -*- coding: utf-8 -*-
-"""一次性导出 VNCCS Pose Studio 的人偶网格数据（vertices/indices/bones/weights）。
+"""一次性离线工具：导出 VNCCS Pose Studio 的人偶网格数据（vertices/indices/bones/weights）。
 
-之后前端直接静态加载 character.json，Forge 侧不需要任何 MakeHuman 依赖。
+产物 arkv/client/pose3d/character.json 由前端静态加载，Forge 运行时不需要任何 MakeHuman 依赖。
+
+注意：
+- 本文件**必须留在 tools/**，不能放回 scripts/。scripts/ 是 Forge 扩展的自动加载目录，
+  放进去了每次启动 Forge 都会执行它、去读下方 BASE 指向的外部目录并覆写 character.json。
+- 只有在需要重新生成 character.json 时才手动运行：python tools/export_character.py
+  运行需要本机存在一份 ComfyUI_VNCCS_Utils（BASE 指向），纯离线出货不依赖它。
 """
 import sys, os, types, importlib, json
 import numpy as np
