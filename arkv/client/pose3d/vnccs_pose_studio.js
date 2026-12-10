@@ -912,6 +912,30 @@ const STYLES = `
     display: block;
 }
 
+/* 画布锁定导出尺寸：canvas 后备缓冲 = view_width×view_height，CSS 等比缩放到容器内 */
+.vnccs-ps-canvas-wrap.vnccs-ps-canvas-locked {
+    display: flex;
+    align-items: center;
+    justify-content: center;
+}
+
+.vnccs-ps-canvas-wrap.vnccs-ps-canvas-locked canvas {
+    width: auto !important;
+    height: auto !important;
+    max-width: 100% !important;
+    max-height: 100% !important;
+    aspect-ratio: var(--vnccs-ps-canvas-aspect, 1);
+}
+
+.vnccs-ps-canvas-wrap.vnccs-ps-canvas-locked::after {
+    content: "";
+    position: absolute;
+    inset: 0;
+    pointer-events: none;
+    border: 1px solid rgba(255, 165, 0, 0.35);
+    border-radius: 2px;
+}
+
 /* === Action Bar === */
 .vnccs-ps-actions {
     display: flex;
@@ -3108,6 +3132,35 @@ class PoseStudioWidget {
         dimRow.appendChild(this.createInputField("Height", "view_height", "number", 64, 4096, 8));
         camSection.content.appendChild(dimRow);
 
+        // 画布＝导出尺寸：把 WebGL canvas 的后备缓冲直接设成 view_width×view_height，
+        // 导出就是这一张画布的像素，取景框同时保留（此时框正好贴住画布边界）。
+        const canvasLockField = document.createElement("div");
+        canvasLockField.className = "vnccs-ps-field";
+        const canvasLockBtn = document.createElement("button");
+        canvasLockBtn.className = "vnccs-ps-btn";
+        canvasLockBtn.style.width = "100%";
+        canvasLockBtn.dataset.canvasLock = "1";
+        const syncCanvasLockBtn = () => {
+            const w = Math.round(Number(this.exportParams.view_width) || 1024);
+            const h = Math.round(Number(this.exportParams.view_height) || 1024);
+            const locked = !!this._canvasLocked;
+            canvasLockBtn.innerText = locked
+                ? `画布已锁定 ${w}×${h} · 点击解除`
+                : "画布＝导出尺寸";
+            canvasLockBtn.classList.toggle("primary", locked);
+            canvasLockBtn.title = locked
+                ? "画布后备缓冲已等于导出尺寸，改宽度/高度会跟着同步；点击恢复自适应画布"
+                : "把画布后备缓冲设成导出宽度×高度，导出所见即所得";
+        };
+        canvasLockBtn.onclick = () => {
+            this.toggleCanvasLock();
+            syncCanvasLockBtn();
+        };
+        this._syncCanvasLockBtn = syncCanvasLockBtn;
+        canvasLockField.appendChild(canvasLockBtn);
+        camSection.content.appendChild(canvasLockField);
+        syncCanvasLockBtn();
+
         const zoomField = this.createSliderField("Zoom", "cam_zoom", 0.1, 7.0, 0.01, 1.0, this.exportParams, true);
         camSection.content.appendChild(zoomField);
 
@@ -4107,8 +4160,10 @@ class PoseStudioWidget {
             if (isDimension) {
                 this._lastResizeW = 0;
                 this._lastResizeH = 0;
-                this.resize();
+                if (this._canvasLocked) this.applyCanvasLock();
+                else this.resize();
                 this.updateCaptureCameraPreview();
+                if (this._syncCanvasLockBtn) this._syncCanvasLockBtn();
             }
             this.syncToNode(isDimension);
         });
@@ -8141,6 +8196,11 @@ class PoseStudioWidget {
             return;
         }
         if (this.viewer && this.canvasContainer) {
+            // 锁定模式下画布尺寸由导出宽高决定，容器变化不参与
+            if (this._canvasLocked) {
+                this.applyCanvasLock();
+                return;
+            }
             const rect = this.canvasContainer.getBoundingClientRect();
             const targetW = Math.round(rect.width);
             const targetH = Math.round(rect.height);
@@ -8158,6 +8218,59 @@ class PoseStudioWidget {
                 }
             }
         }
+    }
+
+    _canvasLockSize() {
+        const w = Math.max(64, Math.min(4096, Math.round(Number(this.exportParams.view_width) || 1024)));
+        const h = Math.max(64, Math.min(4096, Math.round(Number(this.exportParams.view_height) || 1024)));
+        return { w, h };
+    }
+
+    /** 画布后备缓冲 = 导出尺寸；CSS 用 aspect-ratio 等比缩放显示。 */
+    applyCanvasLock() {
+        if (!this.viewer || !this.canvasContainer) return;
+        const { w, h } = this._canvasLockSize();
+        this._canvasLocked = { w, h };
+        this.canvasContainer.classList.add("vnccs-ps-canvas-locked");
+        this.canvasContainer.style.setProperty("--vnccs-ps-canvas-aspect", `${w} / ${h}`);
+        this._lastResizeW = 0;
+        this._lastResizeH = 0;
+        // 后备缓冲精确等于导出宽高：锁定时把像素比压到 1（导出链路本来就是 ratio 1 出图），
+        // 避免高分屏 DPR 把后备缓冲放大成 w*DPR × h*DPR。
+        const renderer = this.viewer.renderer;
+        if (renderer) {
+            this._lockedPixelRatio = renderer.getPixelRatio();
+            renderer.setPixelRatio(1);
+        }
+        this.viewer.resize(w, h);
+        this.updateCaptureCameraPreview();
+        if (this._activeHandSide) this.positionHandControlPopover(this._activeHandSide);
+    }
+
+    releaseCanvasLock() {
+        this._canvasLocked = null;
+        if (this.canvasContainer) {
+            this.canvasContainer.classList.remove("vnccs-ps-canvas-locked");
+            this.canvasContainer.style.removeProperty("--vnccs-ps-canvas-aspect");
+        }
+        this._lastResizeW = 0;
+        this._lastResizeH = 0;
+        const renderer = this.viewer && this.viewer.renderer;
+        if (renderer && this._lockedPixelRatio) {
+            renderer.setPixelRatio(this._lockedPixelRatio);
+            this._lockedPixelRatio = null;
+        }
+        this.resize();
+        this.updateCaptureCameraPreview();
+    }
+
+    toggleCanvasLock() {
+        if (this._canvasLocked) {
+            this.releaseCanvasLock();
+            return false;
+        }
+        this.applyCanvasLock();
+        return true;
     }
 
     updateMainUIScale() {

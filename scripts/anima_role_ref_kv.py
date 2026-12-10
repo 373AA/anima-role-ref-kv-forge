@@ -539,19 +539,28 @@ class Script(scripts.Script):
 
     def ui(self, is_img2img):
         adapters = list_adapters()
-        gr.HTML("<style>.arkv-hidden{display:none !important}</style>")
-        with gr.Accordion("Anima 角色配方（三槽位 · 任意组合）", open=False):
+        # gradio 的浮动标签默认压在图片左上角（深色胶囊挡住头部），
+        # 这里把标签行让出 26px，图片整体下移，标题不再遮住画面上半部分。
+        gr.HTML(
+            "<style>"
+            ".arkv-hidden{display:none !important}"
+            ".arkv-slot > label.float{background:transparent !important;white-space:nowrap}"
+            ".arkv-slot .upload-container{margin-top:26px !important;height:calc(100% - 66px) !important}"
+            ".arkv-slot .image-frame{height:100% !important}"
+            "</style>"
+        )
+        with gr.Accordion("Anima 角色配方（三槽位 · 任意组合）", open=True):
             enabled = gr.Checkbox(
                 False,
                 label="启用插件（三个槽位可任意单独或组合使用；关闭时完全不改提示词）",
             )
             with gr.Row():
                 with gr.Column(min_width=180):
-                    ref_image = gr.Image(type="pil", label="① 人像槽（角色流）", height=280,
+                    ref_image = gr.Image(type="pil", label="① 人像槽（角色流）", height=306,
                                          elem_classes=["arkv-slot"])
                     role_btn = gr.Button("🎨 从图库选人像")
                 with gr.Column(min_width=180):
-                    pose_image = gr.Image(type="pil", label="② 姿势槽（姿势流 · 可切深度图）", height=280,
+                    pose_image = gr.Image(type="pil", label="② 姿势槽（姿势流 · 可切深度图）", height=306,
                                           interactive=True, elem_classes=["arkv-slot"],
                                           elem_id="arkv_pose_image")
                     with gr.Row():
@@ -633,8 +642,18 @@ class Script(scripts.Script):
             return None
 
         selected = dict(arkv_gallery.STATE.get("selected") or {})
+        # 先取到槽位图：自动补景别要看白模在画面里的占比
+        try:
+            ref_image = _coerce_image(ref_image) or _slot_image("role")
+            pose_image = _coerce_image(pose_image) or _slot_image("pose")
+        except Exception as exc:
+            log(f"读取槽位图失败（继续）：{exc}")
+            ref_image = _coerce_image(ref_image)
+            pose_image = _coerce_image(pose_image)
         positive, negative, summary = arkv_recipe.build_recipe(
-            p.prompt, p.negative_prompt, style, selected, costume_text or ""
+            p.prompt, p.negative_prompt, style, selected, costume_text or "",
+            pose_image=pose_image,
+            auto_framing=bool(getattr(shared.opts, "arkv_auto_framing", True)),
         )
         # Forge 在 process 之前就生成了 all_prompts，只改 p.prompt 不生效，必须同步改批次提示词
         p.prompt = positive
@@ -648,8 +667,6 @@ class Script(scripts.Script):
         log(f"提示词：{positive[:220]}")
 
         with _script_error_catch("process"):
-            ref_image = _coerce_image(ref_image) or _slot_image("role")
-            pose_image = _coerce_image(pose_image) or _slot_image("pose")
             _run_core(p, net, ref_image, pose_image, adapter, strength, megapixels)
 
     def postprocess(self, p, processed, enabled, ref_image, pose_image, adapter, strength, megapixels,
@@ -778,13 +795,20 @@ _patch_attention()
 
 
 class ApiScript(scripts.Script):
-    """可通过 API 的 script_name 显式调用的同功能入口（参数顺序与 Script 一致）。"""
+    """API 入口：注册为 always-on 脚本，走与 UI 完全相同的 process 链路。
+
+    注意：不能注册成可选脚本——A1111 的 Script.run() 默认返回 None，
+    /sdapi/v1/txt2img 用 script_name 调可选脚本时会得到一个 None 的 Processed，
+    报 'NoneType' object has no attribute 'extra_images'。
+    """
+
+    alwayson = True
 
     def title(self):
         return "Anima RoleRefKV API"
 
     def show(self, is_img2img):
-        return not is_img2img
+        return scripts.AlwaysVisible
 
     def ui(self, is_img2img):
         adapters = list_adapters()
@@ -832,6 +856,8 @@ try:
             gr.Slider, {"minimum": 1, "maximum": 28, "step": 1}, section=section))
         shared.opts.add_option("anima_refkv_mp", shared.OptionInfo(
             0.5625, "参考面积上限（MP）", gr.Slider, {"minimum": 0.1, "maximum": 2.0, "step": 0.01}, section=section))
+        shared.opts.add_option("arkv_auto_framing", shared.OptionInfo(
+            True, "用姿势槽时自动补景别（提示词里没写 full body / cowboy shot 等时才补）", section=section))
 
     script_callbacks.on_ui_settings(on_ui_settings)
     script_callbacks.on_script_unloaded(on_script_unloaded)
