@@ -13,7 +13,9 @@
 
 1. `arkv/models`（插件自带，自动下载默认落这里）
 2. `<ComfyUI>/models`（Forge 的标准模型目录）
-3. `D:\01simpai\SimpleModels`（装过 SimpAI 的机器直接复用）
+3. `<插件根>/../../models`
+
+插件不读取任何外部软件的目录，全部权重都在上表范围内自给自足。
 
 也可以在 `models_root` 里写一个绝对路径，插件就只用那个目录。
 

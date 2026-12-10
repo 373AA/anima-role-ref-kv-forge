@@ -103,10 +103,9 @@ def resolve_models_root(raw: str = "") -> str:
     plugin_models = os.path.join(HERE, "models")
     webui_models = os.path.join(os.path.dirname(PLUGIN_DIR), "models")
     candidates = [
-        plugin_models,          # 插件自带（自动下载目标）
+        plugin_models,          # 插件自带（自动下载目标，首选）
         webui_models,           # Forge/ComfyUI 标准 models 目录
         os.path.join(os.path.dirname(os.path.dirname(PLUGIN_DIR)), "models"),
-        r"D:\01simpai\SimpleModels",   # 装过 SimpAI 的机器
     ]
     for cand in candidates:
         if os.path.isdir(os.path.join(cand, "sam3dbody")):
