@@ -60,7 +60,11 @@ models/
 例如 `{EP}/longxianshen/anima-role-ref-kv-models/resolve/main/sam3dbody/model.ckpt`
 
 公开仓库地址：https://huggingface.co/longxianshen/anima-role-ref-kv-models
-（346 个文件 / 约 3.4 GB，搬运自各组件原作者仓库，版权归原作者）
+（949 个文件 / 约 3.4 GB，搬运自各组件原作者仓库，版权归原作者）
+
+仓库里除这三组权重，还放了离线导出工具要用的 MakeHuman 资产
+（`tools/_vnccs_data/CharacterData/makehuman/`，603 文件 / 117 MB，CC0），
+用 `python tools/fetch_makehuman.py` 拉取，与运行时权重无关。
 
 ### SAM 3D Body（原作者）
 

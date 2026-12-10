@@ -38,17 +38,28 @@ _vnccs_data/
 
 脚本不读取插件目录以外的任何文件。
 
-### 数据目录被 git 忽略
+### 数据目录被 git 忽略，从镜像仓库拉
 
-`_vnccs_data/CharacterData/makehuman/`（117 MB）在 `.gitignore` 内，不进仓库。
-换机克隆后若需要重新生成 `character.json`，从任一 `ComfyUI_VNCCS_Utils` 里把
-`CharacterData/makehuman/` 整目录复制到该位置即可，目录层级保持不变：
+`_vnccs_data/CharacterData/makehuman/`（603 文件 / 117 MB，CC0）在 `.gitignore` 内，不进仓库。
+换机克隆后要重新生成 `character.json` 时，跑一次：
 
+```powershell
+<forge>\system\python\python.exe tools\fetch_makehuman.py
 ```
-.../ComfyUI_VNCCS_Utils/CharacterData/makehuman/  →  tools/_vnccs_data/CharacterData/makehuman/
+
+脚本从公开镜像仓库 `longxianshen/anima-role-ref-kv-models` 的
+`tools/_vnccs_data/CharacterData/makehuman/` 取文件，只补缺的，大小不符才重下。
+默认端点 `https://hf-mirror.com`，网络环境不同可以：
+
+```powershell
+python tools\fetch_makehuman.py --endpoint https://huggingface.co
+python tools\fetch_makehuman.py --force      # 无视本地，全部重下
 ```
 
-只跑插件本身不需要这一步。
+只用标准库，不依赖 requests / huggingface_hub。`export_character.py` 发现数据缺失时
+会直接提示这条命令。
+
+只跑插件本身不需要这一步 —— `character.json` 已经在仓库里。
 
 ### 复现性
 

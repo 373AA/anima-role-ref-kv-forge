@@ -13,6 +13,7 @@ arkv/local_paths.py
 arkv/models/
 
 # 离线构建工具的 MakeHuman 数据（117 MB，仅重生成 character.json 时使用，运行时不需要）
+# 换机后跑 tools/fetch_makehuman.py 从 HF 镜像仓库拉取
 tools/_vnccs_data/CharacterData/makehuman/
 
 # 用户姿势库（导出产物）与导出缓存

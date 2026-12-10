@@ -18,7 +18,10 @@ BASE = os.path.join(HERE, '_vnccs_data')
 OUT = os.path.normpath(os.path.join(HERE, '..', 'arkv', 'client', 'pose3d', 'character.json'))
 
 if not os.path.isdir(os.path.join(BASE, 'CharacterData', 'makehuman')):
-    raise SystemExit('[export] 缺少 tools/_vnccs_data/CharacterData/makehuman，请先补齐数据目录')
+    raise SystemExit(
+        '[export] 缺少 tools/_vnccs_data/CharacterData/makehuman（603 文件 / 约 117 MB，CC0 资产）。\n'
+        '         跑一次 python tools/fetch_makehuman.py 从镜像仓库补齐，然后重试。'
+    )
 
 # 造一个假父包，让 nodes/pose_studio.py 里的 ..CharacterData 相对导入能解析
 pkg = types.ModuleType('vnccs')
