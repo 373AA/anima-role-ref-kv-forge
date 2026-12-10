@@ -11,8 +11,12 @@
 
 from __future__ import annotations
 
+# 完全空预设：不注入任何前缀/负向，也不自动补景别，一切交给提示词
+EMPTY_STYLE = "完全空（纯提示词）"
+
 # 12 种画风预设：key 是显示名，值是 (正向前缀, 负向前缀)
 STYLE_PRESETS = {
+    EMPTY_STYLE: ("", ""),
     "无预设（跟随参考图）": ("", ""),
     "写实人像写真": (
         "photorealistic portrait photo, natural skin texture, soft window light, 85mm lens, shallow depth of field, fine detail",
@@ -130,25 +134,21 @@ def _dedupe_join(parts):
 
 
 def costume_keywords(selected, override=""):
-    """服装槽 → 英文关键词。override（用户手填）优先。"""
+    """服装槽 → 英文关键词。只认文本框填写的 override；空就是空，不翻图库旧记录。"""
     if override and override.strip():
         return override.strip()
-    item = (selected or {}).get("costume") or {}
-    for key in ("prompt", "name"):
-        value = (item.get(key) or "").strip()
-        if value:
-            return value
     return ""
 
 
 def build_recipe(base_prompt, base_negative, style, selected, costume_override="",
                  pose_image=None, auto_framing=True):
     """返回 (正向提示词, 负向提示词, 配方摘要)。"""
+    is_empty = style == EMPTY_STYLE
     prefix, neg_prefix = STYLE_PRESETS.get(style, STYLE_PRESETS[DEFAULT_STYLE])
     costume = costume_keywords(selected, costume_override)
 
     framing = ""
-    if pose_image is not None and auto_framing and not has_framing(base_prompt):
+    if not is_empty and pose_image is not None and auto_framing and not has_framing(base_prompt):
         framing = pose_framing(pose_image)
 
     positive = _dedupe_join([prefix, base_prompt, costume, framing, POSE_HINT])

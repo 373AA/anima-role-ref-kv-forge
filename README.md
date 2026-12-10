@@ -79,6 +79,34 @@
 - 不要把 MP 当强度用：MP 到 1.0 时参考图占满画布，主体被挤出构图
 - 只放姿势时，姿势图建议用**深度图**或**素体白模**，写实照片会把材质和背景一起带进来
 
+## 人脸提取（可选）
+
+人像槽最前面是一个无模型的视图切换图标按钮，下面四个动作图标按钮各并排自己的模型下拉（按钮仅图标、44px 宽）：
+
+| 图标 | 作用 | 并排的模型下拉 |
+| --- | --- | --- |
+| 🔄 | 在 原图 / 矩形脸 / 仅脸 / 头发 / 全身 间循环；KV 用当前槽位显示的那张（无模型） | — |
+| 🔍 | 框模型检测，出矩形裁脸 | 框模型（`face_yolov8m.pt` 等） |
+| ✂️ | 脸部分割，只抠脸部 | 脸部分割（`*_face_seg.pt`） |
+| 💇 | 头+发分割，保留整头与发型 | HeadHair 类模型（`Anzhc HeadHair seg y8m.pt`） |
+| 🧍 | 人物分割，抠出可见整个人物 | 人物分割（`person_*-seg.pt`） |
+
+- **不依赖 ADetailer 扩展**：检测/分割推理由插件自带（`arkv/face_detect.py`，直接用 ultralytics），
+  没装 ADetailer 扩展也能用。
+- 每个下拉留「自动」按规则找对应模型，也可手动选任意 `.pt`。
+- **模型存放**：框 / 分割 `.pt` 放到 `webui/models/adetailer` 或 `webui/models/ultralytics`（路径约定不变），
+  下拉会自动列出这两个目录下全部 `.pt`；权重**不随本仓库分发**，来源见下表。
+- 分割抠脸质量取决于所选模型；动漫脸模型用到写实照片上额头/头发可能有缺块，属模型本身局限。
+
+### 模型来源（检测 / 分割）
+
+| 用途 | 本地模型 | 原作者出处 | 许可 |
+| --- | --- | --- | --- |
+| 框检测（🔍） | `face_yolov8m.pt` / `face_yolov8n.pt` / `face_yolov8s.pt` / `face_yolov8n_v2.pt` / `face_yolov9c.pt` | HF [Bingsu/adetailer](https://huggingface.co/Bingsu/adetailer)（GitHub [Bing-su/adetailer](https://github.com/Bing-su/adetailer)） | AGPL-3.0，以上游为准 |
+| 仅脸分割（✂️） | `99coins_anime_girl_face_m_seg.pt` | Civitai [#1076050](https://civitai.com/models/1076050)（作者 99coins；原站是 zip 包，解压后取 `.pt`） | 以上游仓库为准 |
+| 头+发分割（💇） | `Anzhc HeadHair seg y8m.pt`（另有 `y8n`） | HF [Anzhc/Anzhcs_YOLOs](https://huggingface.co/Anzhc/Anzhcs_YOLOs) | 以上游仓库为准 |
+| 人物分割（🧍） | `person_yolov8m-seg.pt` / `person_yolov8n-seg.pt` / `person_yolov8s-seg.pt` | HF [Bingsu/adetailer](https://huggingface.co/Bingsu/adetailer) | AGPL-3.0，以上游为准 |
+
 ## 已知限制
 
 - 仅验证 Anima 2B（28 blocks）；2.9B（40 blocks）的块索引重映射未实现
@@ -96,6 +124,7 @@ anima-role-ref-kv-forge/
 ├── arkv/
 │   ├── gallery.py        图库索引 + FastAPI 路由 + git 同步 + client.js 路由
 │   ├── recipe.py         12 种画风预设 + 三槽位 → 提示词组装
+│   ├── face_detect.py    自带 YOLO 检测/分割推理（不依赖 ADetailer 扩展）
 │   └── client/gallery.js 选图器实现（走后端路由，改完刷新即生效）
 ├── scripts/
 │   └── anima_role_ref_kv.py  KV 核心 + Script + ApiScript

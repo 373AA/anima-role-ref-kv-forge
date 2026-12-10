@@ -27,6 +27,9 @@ ui_shots/
 *.jpg
 *.webp
 
+# 本地回滚备份（不纳入提交）
+_backup_*/
+
 # 例外：随包分发的必需素材必须提交
 #   白模皮肤贴图 / 姿势库缩略图 / MakeHuman 缩略图
 !arkv/client/pose3d/poses/*.webp

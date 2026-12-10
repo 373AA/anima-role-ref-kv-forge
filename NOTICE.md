@@ -101,6 +101,10 @@ Pose Studio（3D 白模摆姿势）这一块移植自下列项目，**相关源�
 | SAM 3D Body（`sam3dbody/`） | HuggingFace `jetjodh/sam-3d-body-dinov3` | 参考图 → 3D 人体姿势，许可以上游仓库为准 |
 | BiRefNet-lite | HuggingFace `ZhengPeng7/BiRefNet_lite`（搬运镜像 `longxianshen/anima-role-ref-kv-models`） | 人体抠图，许可以上游仓库为准 |
 | DWPose（`yolox_l.onnx`、`dw-ll_ucoco_384_bs5.torchscript.pt`） | HuggingFace `yzd-v/DWPose`、`hr16/DWPose-TorchScript-BatchSize5` | OpenPose 兜底链路，可选，许可以上游仓库为准 |
+| 人脸框检测（`face_yolov8m/n/s.pt`、`face_yolov9c.pt` 等） | HuggingFace `Bingsu/adetailer`（GitHub `Bing-su/adetailer`，AGPL-3.0） | 人像槽 🔍 矩形裁脸，许可以上游仓库为准 |
+| 仅脸分割（`99coins_anime_girl_face_m_seg.pt`） | Civitai 模型 [#1076050](https://civitai.com/models/1076050)（作者 99coins） | 人像槽 ✂️ 仅脸抠脸，原站为 zip 包，许可以上游为准 |
+| 头+发分割（`Anzhc HeadHair seg y8m/y8n.pt`） | HuggingFace `Anzhc/Anzhcs_YOLOs`（作者 Anzhc） | 人像槽 💇 整头+发型抠脸，许可以上游仓库为准 |
+| 人物分割（`person_yolov8m/n/s-seg.pt`） | HuggingFace `Bingsu/adetailer` | 人像槽 🧍 全身抠人，许可以上游仓库为准 |
 
 所有文件统一有自建镜像 `longxianshen/anima-role-ref-kv-models`（公开，仅搬运，
 版权归各原作者），插件默认先取镜像、失败再回原作者仓库。

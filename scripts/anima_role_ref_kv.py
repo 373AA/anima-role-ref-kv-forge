@@ -29,6 +29,7 @@ _EXT_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 if _EXT_DIR not in sys.path:
     sys.path.insert(0, _EXT_DIR)
 
+from arkv import face_detect  # noqa: E402
 from arkv import gallery as arkv_gallery  # noqa: E402
 from arkv import recipe as arkv_recipe  # noqa: E402
 
@@ -52,6 +53,13 @@ STATE = {
     "message": "",
     "hooks": [],
     "capture": None,
+    # 人脸提取：原图 / 矩形裁脸 / 仅脸 / 头发 / 全身 多图缓存，界面循环切换
+    "role_orig": None,
+    "role_bbox": None,
+    "role_face": None,
+    "role_headhair": None,
+    "role_person": None,
+    "role_view": 0,
 }
 
 _PATCHED = {"done": False}
@@ -456,11 +464,238 @@ def _apply_image_slot(slot):
 
 
 def _apply_role():
+    # 标记这次是图库回填：随后触发的 change 事件据此跳过 STATE 清理，
+    # 避免刚选中的图库记录被本地换图逻辑误清掉。
+    STATE["_role_applying"] = True
+    _reset_role_face_cache()
     return _apply_image_slot("role")
 
 
+def _on_slot_changed(slot, applying_key, value):
+    """本地拖入/粘贴新图时，丢掉旧的图库选中记录。
+
+    运行时槽位只认控件值、不从 gallery STATE 兜底捡图；这里清理记录只是
+    为了配方摘要标签不残留旧素材名。图库回填由 apply 侧打标记跳过。
+    """
+    if not STATE.get(applying_key, False) and _coerce_image(value) is not None:
+        arkv_gallery.clear_slot(slot)
+    STATE[applying_key] = False
+    return gr.update(value=_summary_text())
+
+
+def _on_role_changed(value):
+    # 本地换了新图：丢掉上一张提取出的原图/裁脸/抠脸，避免旧图残留
+    if not STATE.get("_role_applying", False) and _coerce_image(value) is not None:
+        _reset_role_face_cache()
+    return _on_slot_changed("role", "_role_applying", value)
+
+
+def _face_model_dirs():
+    return [os.path.join(paths.models_path, "adetailer"), os.path.join(paths.models_path, "ultralytics")]
+
+
+def _list_ad_models():
+    """枚举 AD/ultralytics 目录下全部 .pt，返回 [(相对路径标签, 绝对路径)]。"""
+    out = []
+    for root in _face_model_dirs():
+        if not os.path.isdir(root):
+            continue
+        for dp, _, fns in os.walk(root):
+            for fn in fns:
+                if not fn.lower().endswith(".pt"):
+                    continue
+                abs_p = os.path.join(dp, fn)
+                rel = os.path.relpath(abs_p, paths.models_path).replace(os.sep, "/")
+                out.append((rel, abs_p))
+    out.sort(key=lambda x: x[0])
+    return out
+
+
+def _resolve_face_bbox_model():
+    """扫描本地 models 目录，找 YOLO 人脸框模型（yolov8m > s > n > v9c）。"""
+    bad = ("nipple", "pussy", "anus", "pubic", "cameltoe", "eye", "lips", "mouth", "hand")
+    scored = []
+    for root in _face_model_dirs():
+        if not os.path.isdir(root):
+            continue
+        for dp, _, fns in os.walk(root):
+            for fn in fns:
+                if not fn.lower().endswith(".pt"):
+                    continue
+                stem = fn.lower()
+                if "face" not in stem or any(b in stem for b in bad):
+                    continue
+                if "seg" in os.path.basename(dp).lower() or "seg" in stem:
+                    continue
+                rank = 0 if "yolov8m" in stem else 1 if "yolov8s" in stem else 2 if "yolov8n" in stem else 3
+                scored.append((rank, os.path.join(dp, fn)))
+    if not scored:
+        return None
+    scored.sort(key=lambda x: x[0])
+    return scored[0][1]
+
+
+def _segm_models(keyword):
+    """找分割模型：segm 目录或文件名含 seg，且文件名含关键字。"""
+    hits = []
+    for root in _face_model_dirs():
+        if not os.path.isdir(root):
+            continue
+        for dp, _, fns in os.walk(root):
+            for fn in fns:
+                if not fn.lower().endswith(".pt"):
+                    continue
+                stem = fn.lower()
+                if keyword in stem and ("seg" in os.path.basename(dp).lower() or "seg" in stem):
+                    hits.append(os.path.join(dp, fn))
+    return hits
+
+
+def _resolve_face_segm_model():
+    hits = _segm_models("face")
+    return hits[0] if hits else None
+
+
+def _resolve_headhair_model():
+    hits = _segm_models("head") + _segm_models("hair")
+    return hits[0] if hits else None
+
+
+def _resolve_person_model():
+    hits = _segm_models("person")
+    return hits[0] if hits else None
+
+
+def _ad_yolo_predict(model_path, image, confidence=0.3):
+    """插件自带 YOLO 推理（不依赖 ADetailer 扩展）。"""
+    return face_detect.detect(model_path, image, confidence=confidence, device="")
+
+
+def _crop_margin(img, bbox, mx=0.25, my=0.30):
+    W, H = img.size
+    x1, y1, x2, y2 = [int(round(v)) for v in bbox]
+    bw, bh = max(1, x2 - x1), max(1, y2 - y1)
+    px, py = int(bw * mx), int(bh * my)
+    x1, y1 = max(0, x1 - px), max(0, y1 - py)
+    x2, y2 = min(W, x2 + px), min(H, y2 + py)
+    return img.crop((x1, y1, x2, y2)), (x1, y1, x2, y2)
+
+
+def _reset_role_face_cache():
+    for k in ("role_orig", "role_bbox", "role_face", "role_headhair", "role_person"):
+        STATE[k] = None
+    STATE["role_view"] = 0
+
+
+def _extract_role_bbox(ref_image, face_model=""):
+    """检测人脸框 → 矩形裁脸（不跑分割抠脸）。"""
+    img = _coerce_image(ref_image)
+    if img is None:
+        return gr.update(), gr.update(value="人像槽还没有图，先放一张参考图")
+
+    if face_model and os.path.isfile(face_model):
+        bbox_model = face_model
+    else:
+        bbox_model = _resolve_face_bbox_model()
+    if not bbox_model:
+        return gr.update(), gr.update(value="未找到 YOLO 人脸模型（models/adetailer 下放 face_yolov8*.pt）")
+    try:
+        pred = _ad_yolo_predict(bbox_model, img, 0.3)
+    except Exception as exc:
+        log(f"人脸检测失败：{exc}")
+        return gr.update(), gr.update(value=f"人脸检测失败：{exc}")
+    if not pred.bboxes:
+        return gr.update(), gr.update(value="未检测到正脸，换一张面部清晰的参考图")
+
+    bbox_crop, _ = _crop_margin(img, pred.bboxes[0])
+    STATE["role_orig"] = img
+    STATE["role_bbox"] = bbox_crop
+    # 换新图重裁，旧的分割结果全部作废
+    STATE["role_face"] = None
+    STATE["role_headhair"] = None
+    STATE["role_person"] = None
+    STATE["role_view"] = 1
+    STATE["_role_applying"] = True
+    return gr.update(value=bbox_crop), gr.update(value="已出矩形裁脸；再用下面的分割按钮出对应抠图")
+
+
+def _composite_cutout(src, sp):
+    cut, (sx1, sy1, sx2, sy2) = _crop_margin(src, sp.bboxes[0])
+    mask = sp.masks[0].convert("L").crop((sx1, sy1, sx2, sy2))
+    bg = Image.new("RGB", cut.size, (255, 255, 255))
+    return Image.composite(cut, bg, mask)
+
+
+def _segm_cutout(ref_image, model, resolver, store_key, label):
+    """通用分割抠图：源图取原图，按所选/自动模型出白底抠图并切到该视图。"""
+    src = STATE.get("role_orig") or _coerce_image(ref_image)
+    if src is None:
+        return gr.update(), gr.update(value="人像槽还没有图，先放一张参考图")
+
+    segm_path = model if (model and os.path.isfile(model)) else resolver()
+    if not segm_path:
+        return gr.update(), gr.update(value=f"未找到{label}模型，在下拉里手动选一个对应 .pt")
+    try:
+        sp = _ad_yolo_predict(segm_path, src, 0.3)
+    except Exception as exc:
+        log(f"{label}失败：{exc}")
+        return gr.update(), gr.update(value=f"{label}失败：{exc}")
+    if not (sp.masks and sp.bboxes):
+        return gr.update(), gr.update(value="该模型没出掩码，换对应分割模型试试")
+
+    cut = _composite_cutout(src, sp)
+    STATE["role_orig"] = src
+    STATE[store_key] = cut
+    labels = [k for k, _ in _role_views()]
+    STATE["role_view"] = labels.index(label) if label in labels else len(labels) - 1
+    STATE["_role_applying"] = True
+    return gr.update(value=cut), gr.update(value=f"已生成{label}，点「切换」循环查看")
+
+
+def _extract_role_face_seg(ref_image, model=""):
+    return _segm_cutout(ref_image, model, _resolve_face_segm_model, "role_face", "仅脸")
+
+
+def _extract_role_headhair(ref_image, model=""):
+    return _segm_cutout(ref_image, model, _resolve_headhair_model, "role_headhair", "头发")
+
+
+def _extract_role_person(ref_image, model=""):
+    return _segm_cutout(ref_image, model, _resolve_person_model, "role_person", "全身")
+
+
+def _role_views():
+    views = [("原图", STATE.get("role_orig"))]
+    if STATE.get("role_bbox") is not None:
+        views.append(("矩形脸", STATE["role_bbox"]))
+    if STATE.get("role_face") is not None:
+        views.append(("仅脸", STATE["role_face"]))
+    if STATE.get("role_headhair") is not None:
+        views.append(("头发", STATE["role_headhair"]))
+    if STATE.get("role_person") is not None:
+        views.append(("全身", STATE["role_person"]))
+    return [(k, v) for k, v in views if v is not None]
+
+
+def _toggle_role_image():
+    """在 原图 / 矩形脸 / 仅脸 / 头发 / 全身 之间循环；KV 用当前槽位显示的那张。"""
+    views = _role_views()
+    if len(views) <= 1:
+        return gr.update(), gr.update(value="还没提取人脸，先点上面的按钮")
+    nxt = (STATE.get("role_view", 0) + 1) % len(views)
+    STATE["role_view"] = nxt
+    label, img = views[nxt]
+    STATE["_role_applying"] = True
+    return gr.update(value=img), gr.update(value=f"当前显示：{label}")
+
+
 def _apply_pose():
+    STATE["_pose_applying"] = True
     return _apply_image_slot("pose")
+
+
+def _on_pose_changed(value):
+    return _on_slot_changed("pose", "_pose_applying", value)
 
 
 def _apply_costume():
@@ -472,10 +707,10 @@ def _apply_costume():
 
 
 def _clear_slot(slot):
-    """清空槽位时同步丢掉图库选中记录。
+    """清空槽位时同步丢掉图库选中记录，保持摘要标签与控件一致。
 
-    否则 Gradio 的 × 只清掉前端图片，后端 _slot_image() 仍会照着
-    gallery STATE 把那张图捡回来，表现为"清不掉"。
+    运行时槽位只认控件值，不再从 gallery STATE 兜底捡图；这里清理记录
+    只是为了配方摘要里不残留旧素材名。
     """
     sel = arkv_gallery.STATE.get("selected")
     if isinstance(sel, dict) and slot in sel:
@@ -547,6 +782,7 @@ class Script(scripts.Script):
             ".arkv-slot > label.float{background:transparent !important;white-space:nowrap}"
             ".arkv-slot .upload-container{margin-top:26px !important;height:calc(100% - 66px) !important}"
             ".arkv-slot .image-frame{height:100% !important}"
+            ".arkv-mini-btn{flex:0 0 44px !important;min-width:44px !important;padding:0 10px !important}"
             "</style>"
         )
         with gr.Accordion("Anima 角色配方（三槽位 · 任意组合）", open=True):
@@ -557,8 +793,38 @@ class Script(scripts.Script):
             with gr.Row():
                 with gr.Column(min_width=180):
                     ref_image = gr.Image(type="pil", label="① 人像槽（角色流）", height=306,
-                                         elem_classes=["arkv-slot"])
+                                         interactive=True, elem_classes=["arkv-slot"])
                     role_btn = gr.Button("🎨 从图库选人像")
+                    ad_choices = [("自动（按规则选对应模型）", "")] + _list_ad_models()
+                    # 视图切换：无模型，放最前，图标短按钮
+                    with gr.Row():
+                        face_toggle = gr.Button("🔄", min_width=44, elem_classes=["arkv-mini-btn"])
+                    with gr.Row():
+                        face_btn = gr.Button("🔍", min_width=44, elem_classes=["arkv-mini-btn"])
+                        face_model = gr.Dropdown(choices=ad_choices, value="",
+                                                 label="框模型（人脸检测，如 face_yolov8m.pt）",
+                                                 interactive=True)
+                    with gr.Row():
+                        face_seg_btn = gr.Button("✂️", min_width=44, elem_classes=["arkv-mini-btn"])
+                        face_seg_model = gr.Dropdown(choices=ad_choices, value="",
+                                                      label="脸部分割（仅脸，*_face_seg.pt）",
+                                                      interactive=True)
+                    with gr.Row():
+                        head_btn = gr.Button("💇", min_width=44, elem_classes=["arkv-mini-btn"])
+                        head_model = gr.Dropdown(choices=ad_choices, value="",
+                                                  label="头+发分割（HeadHair 类，整头+发型）",
+                                                  interactive=True)
+                    with gr.Row():
+                        person_btn = gr.Button("🧍", min_width=44, elem_classes=["arkv-mini-btn"])
+                        person_model = gr.Dropdown(choices=ad_choices, value="",
+                                                    label="人物分割（全身，person_*-seg.pt）",
+                                                    interactive=True)
+                    gr.HTML(
+                        "<div style='font-size:11px;opacity:.72;line-height:1.5;margin-top:2px'>"
+                        "模型存放：框/分割 .pt 放到 <code>models/adetailer</code> 或 <code>models/ultralytics</code>；"
+                        "本插件不依赖 ADetailer 扩展，留「自动」按规则找对应模型。"
+                        "</div>"
+                    )
                 with gr.Column(min_width=180):
                     pose_image = gr.Image(type="pil", label="② 姿势槽（姿势流 · 可切深度图）", height=306,
                                           interactive=True, elem_classes=["arkv-slot"],
@@ -613,14 +879,21 @@ class Script(scripts.Script):
         apply_role.click(_apply_role, [], [ref_image, recipe_text])
         apply_pose.click(_apply_pose, [], [pose_image, recipe_text])
         apply_costume.click(_apply_costume, [], [costume_text, recipe_text])
+        face_btn.click(_extract_role_bbox, [ref_image, face_model], [ref_image, recipe_text])
+        face_seg_btn.click(_extract_role_face_seg, [ref_image, face_seg_model], [ref_image, recipe_text])
+        head_btn.click(_extract_role_headhair, [ref_image, head_model], [ref_image, recipe_text])
+        person_btn.click(_extract_role_person, [ref_image, person_model], [ref_image, recipe_text])
+        face_toggle.click(_toggle_role_image, [], [ref_image, recipe_text])
 
         # 三槽可任意单独/组合使用：清空即关闭该槽，不让之前的选中粘住
         try:
             ref_image.clear(_clear_role, [], [recipe_text])
             pose_image.clear(_clear_pose, [], [recipe_text])
-            log("已绑定 人像/姿势 槽的清除事件")
+            ref_image.change(_on_role_changed, [], [recipe_text])
+            pose_image.change(_on_pose_changed, [], [recipe_text])
+            log("已绑定 人像/姿势 槽的清除与换图事件")
         except Exception as exc:
-            log(f"绑定 Image.clear 失败（不影响生成）：{exc}")
+            log(f"绑定 Image 事件失败（不影响生成）：{exc}")
         try:
             costume_text.change(_costume_changed, [costume_text], [recipe_text])
         except Exception as exc:
@@ -642,14 +915,15 @@ class Script(scripts.Script):
             return None
 
         selected = dict(arkv_gallery.STATE.get("selected") or {})
-        # 先取到槽位图：自动补景别要看白模在画面里的占比
+        # 槽位只认控件值：有图就往下走，没图就是空，不从图库旧记录兜底
         try:
-            ref_image = _coerce_image(ref_image) or _slot_image("role")
-            pose_image = _coerce_image(pose_image) or _slot_image("pose")
+            ref_image = _coerce_image(ref_image)
+            pose_image = _coerce_image(pose_image)
         except Exception as exc:
             log(f"读取槽位图失败（继续）：{exc}")
             ref_image = _coerce_image(ref_image)
             pose_image = _coerce_image(pose_image)
+
         positive, negative, summary = arkv_recipe.build_recipe(
             p.prompt, p.negative_prompt, style, selected, costume_text or "",
             pose_image=pose_image,
@@ -792,43 +1066,6 @@ def _run_core(p, net, ref_image, pose_image, adapter, strength, megapixels):
 
 
 _patch_attention()
-
-
-class ApiScript(scripts.Script):
-    """API 入口：注册为 always-on 脚本，走与 UI 完全相同的 process 链路。
-
-    注意：不能注册成可选脚本——A1111 的 Script.run() 默认返回 None，
-    /sdapi/v1/txt2img 用 script_name 调可选脚本时会得到一个 None 的 Processed，
-    报 'NoneType' object has no attribute 'extra_images'。
-    """
-
-    alwayson = True
-
-    def title(self):
-        return "Anima RoleRefKV API"
-
-    def show(self, is_img2img):
-        return scripts.AlwaysVisible
-
-    def ui(self, is_img2img):
-        adapters = list_adapters()
-        enabled = gr.Checkbox(False, label="启用参考注入")
-        ref_image = gr.Image(type="pil", label="人像槽（角色流，也可填本地路径）", height=220)
-        pose_image = gr.Image(type="pil", label="姿势槽（姿势流）", height=220, interactive=True)
-        adapter = gr.Dropdown(choices=adapters, value=adapters[0] if adapters else None,
-                              label="Adapter（models/Lora）")
-        strength = gr.Slider(0.0, 2.0, value=1.0, step=0.05, label="参考强度",
-                             info="0.6 失效 · 1.0 起效 · >1.2 只增失真不加跟随")
-        megapixels = gr.Slider(0.1, 2.0, value=0.5625, step=0.01, label="参考图面积上限（MP）",
-                               info="别当强度用：1.0 会占满画布、挤构图")
-        status = gr.Textbox(label="状态", interactive=False, lines=2)
-        style = gr.Dropdown(choices=arkv_recipe.STYLE_NAMES, value=arkv_recipe.DEFAULT_STYLE, label="画风预设")
-        costume_text = gr.Textbox(label="服装关键词（英文）", lines=1)
-        recipe_text = gr.Textbox(label="配方摘要", interactive=False, lines=1)
-        return [enabled, ref_image, pose_image, adapter, strength, megapixels, status,
-                style, costume_text, recipe_text]
-
-    process = Script.process
 
 
 def on_script_unloaded():
