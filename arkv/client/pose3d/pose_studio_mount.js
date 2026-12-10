@@ -139,13 +139,20 @@ export async function openPoseStudio(opts = {}) {
     applyBtn.textContent = '导出中…';
     try {
       const ep = w.exportParams || {};
-      const width = Math.round(Number(ep.cam_width) || 1024);
-      const height = Math.round(Number(ep.cam_height) || 1024);
+      // 面板里存的是 view_width / view_height；cam_width 是旧键名，留作兼容
+      const width = Math.round(Number(ep.view_width) || Number(ep.cam_width) || 1024);
+      const height = Math.round(Number(ep.view_height) || Number(ep.cam_height) || 1024);
       const zoom = Number(ep.cam_zoom) || 1;
       const yaw = Number(ep.cam_yaw_deg) || 0;
       const pitch = Number(ep.cam_pitch_deg) || 0;
+      // 画布上那圈黄色取景框＝输出取景范围，导出必须严格按它来：
+      //   width/height 决定输出比例，offset/zoom/yaw/pitch 全部照抄面板参数。
+      // 之前 offset 被写死成 0，人偶就会整体挪位（缩放到 1.4 时可差 170 px）。
+      const offsetX = Number(ep.cam_offset_x) || 0;
+      const offsetY = Number(ep.cam_offset_y) || 0;
 
-      const png = w.viewer && w.viewer.capture(width, height, zoom, [255, 255, 255], 0, 0, yaw, pitch, 1.0);
+      if (!w.viewer) throw new Error('3D 视图还没准备好');
+      const png = w.viewer.capture(width, height, zoom, [255, 255, 255], offsetX, offsetY, yaw, pitch, 1.0);
       if (!png) throw new Error('渲染结果为空');
 
       const resp = await fetch('/arkv/pose/save', {

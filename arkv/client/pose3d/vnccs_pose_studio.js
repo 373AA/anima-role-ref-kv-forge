@@ -5347,7 +5347,9 @@ class PoseStudioWidget {
                     thumb = this.viewer.capture(
                         256, 256,
                         Number(ep.cam_zoom) || 1,
-                        [255, 255, 255], 0, 0,
+                        [255, 255, 255],
+                        Number(ep.cam_offset_x) || 0,
+                        Number(ep.cam_offset_y) || 0,
                         Number(ep.cam_yaw_deg) || 0,
                         Number(ep.cam_pitch_deg) || 0,
                         1.0
