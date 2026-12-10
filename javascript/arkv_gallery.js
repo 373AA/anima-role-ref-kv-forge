@@ -42,10 +42,11 @@
 
   /* Pose Studio（3D 白模）入口。
    * 用动态 import 加载 ES module，避免在普通 script 里写 import 语法。
-   * 与选图器同理，加时间戳防缓存。 */
-  window.arkvOpenPoseStudio = function () {
+   * 与选图器同理，加时间戳防缓存。
+   * opts: { image: 图片地址, autoImport: 是否自动解析 } —— 姿势槽自动送图时用。 */
+  window.arkvOpenPoseStudio = function (opts) {
     import("/arkv/pose3d/pose_studio_mount.js?t=" + Date.now())
-      .then(function (mod) { return mod.openPoseStudio(); })
+      .then(function (mod) { return mod.openPoseStudio(opts || {}); })
       .catch(function (err) {
         console.error("[ARKV] Pose Studio 加载失败", err);
         alert("Pose Studio 加载失败：" + (err && err.message ? err.message : err));

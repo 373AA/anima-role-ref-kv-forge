@@ -557,6 +557,12 @@ class Script(scripts.Script):
                     with gr.Row():
                         pose_btn = gr.Button("🎨 从图库选姿势", scale=1)
                         pose3d_btn = gr.Button("🧍 3D 摆姿势", scale=1)
+                    # 开关：姿势槽换图时自动把图送进 Pose Studio 摆姿势（关掉就只留手动按钮）
+                    pose3d_auto = gr.Checkbox(
+                        value=True,
+                        label="外部图片自动送进 3D 摆姿势",
+                        elem_id="arkv_pose_auto3d",
+                    )
                     # 前端往这里塞提示条：姿势槽里是外部图时，问一句要不要改用白模
                     gr.HTML("", elem_id="arkv_pose_hint")
             with gr.Row():

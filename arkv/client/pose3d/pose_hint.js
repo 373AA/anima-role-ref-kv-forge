@@ -1,10 +1,16 @@
-/* Anima 角色配方 · 姿势槽来源提示
+/* Anima 角色配方 · 姿势槽来源提示 + 自动进 3D
  *
  * 姿势槽里放外部图片（真人照 / 动漫图）时，人物特征会跟着姿势一起被带进画面。
- * 这里在姿势槽下面显示一条提示，给一个「换成白模姿势」的按钮，点了直接开 Pose Studio。
+ * 这里有两种行为，由姿势槽下方的「外部图片自动送进 3D 摆姿势」开关决定：
+ *
+ *   开：图片一进姿势槽，直接把这张图打开到 Pose Studio 并解析成人偶姿势，
+ *       摆好后点「填入姿势槽」把白模图带回来。
+ *   关：只显示一条提示，给个「改用白模姿势」按钮，点了才开。
  *
  * 判定方式：Pose Studio 导出回填时会先设 window.__arkvFromStudioUntil，
  * 在这段时间内换上的图记为「插件来源」；其余变化一律当外部图处理。
+ * 图库选图会设 window.__arkvPoseFromGalleryUntil —— 用户已经选好姿势图了，
+ * 不再自动弹窗，只保留提示条。
  */
 (function () {
   if (window.__arkvPoseHintRan) return;
@@ -12,10 +18,12 @@
 
   var HOST_ID = "arkv_pose_image";
   var HINT_ID = "arkv_pose_hint";
+  var AUTO_ID = "arkv_pose_auto3d";
 
   var lastSrc = null;
   var studioSrc = null;
   var dismissedSrc = null;
+  var autoSrc = null;
 
   function hintEl() {
     return document.getElementById(HINT_ID);
@@ -52,7 +60,7 @@
     var go = el.querySelector("[data-arkv-hint-go]");
     if (go) {
       go.onclick = function () {
-        if (window.arkvOpenPoseStudio) window.arkvOpenPoseStudio();
+        if (window.arkvOpenPoseStudio) window.arkvOpenPoseStudio({ image: lastSrc, autoImport: true });
         else alert("Pose Studio 还没加载，刷新页面再试");
       };
     }
@@ -65,11 +73,41 @@
     }
   }
 
+  /* 读开关：Gradio 的 Checkbox 结构在不同版本里不同，两种都认 */
+  function autoEnabled() {
+    var host = document.getElementById(AUTO_ID);
+    if (!host) return true; // 组件还没渲染出来时按启用处理
+    var box = host.querySelector('input[type="checkbox"]');
+    if (box) return !!box.checked;
+    var aria = host.querySelector('[aria-checked]');
+    if (aria) return aria.getAttribute("aria-checked") === "true";
+    return true;
+  }
+
+  function autoOpen(src) {
+    if (!window.arkvOpenPoseStudio) {
+      show();
+      return;
+    }
+    if (window.__arkvAutoPoseBusy) return; // 防止同一次换图触发两遍
+    window.__arkvAutoPoseBusy = true;
+    setTimeout(function () {
+      window.__arkvAutoPoseBusy = false;
+    }, 1600);
+    try {
+      window.arkvOpenPoseStudio({ image: src, autoImport: true });
+    } catch (err) {
+      console.warn("[ARKV] 自动打开 Pose Studio 失败", err);
+      window.__arkvAutoPoseBusy = false;
+      show();
+    }
+  }
+
   function tick() {
     var host = document.getElementById(HOST_ID);
     if (!host) return;
     var img = host.querySelector("img");
-    var src = img ? (img.currentSrc || img.getAttribute("src") || "") : "";
+    var src = img ? img.currentSrc || img.getAttribute("src") || "" : "";
     if (!src) {
       lastSrc = null;
       hide();
@@ -96,6 +134,30 @@
       hide();
       return;
     }
+
+    // blob: 是 gradio 的本地预览，等它换成真正的 /file= 地址再动，免得抓到已释放的 blob
+    if (/^blob:/i.test(src)) {
+      hide();
+      return;
+    }
+
+    // 图库选来的：用户已经挑好姿势，只提示，不自动弹
+    if (Date.now() < (window.__arkvPoseFromGalleryUntil || 0)) {
+      show();
+      return;
+    }
+
+    if (autoEnabled()) {
+      if (src === autoSrc) {
+        hide();
+        return;
+      }
+      autoSrc = src;
+      hide();
+      autoOpen(src);
+      return;
+    }
+
     show();
   }
 

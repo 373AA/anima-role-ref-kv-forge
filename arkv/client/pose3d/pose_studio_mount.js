@@ -73,7 +73,28 @@ async function pushToPoseSlots(dataUrl) {
   return pushed;
 }
 
-export async function openPoseStudio() {
+async function waitViewerReady(w, timeoutMs = 20000) {
+  const t0 = Date.now();
+  while (Date.now() - t0 < timeoutMs) {
+    if (w.viewer && typeof w.viewer.isInitialized === 'function' && w.viewer.isInitialized()) return true;
+    await new Promise((r) => setTimeout(r, 250));
+  }
+  return false;
+}
+
+/** 把姿势槽里那张图取下来，当成「导入」交给 Pose Studio 解析。 */
+async function autoImportImage(w, src) {
+  if (!(await waitViewerReady(w))) throw new Error('3D 视图还没准备好');
+  const resp = await fetch(src);
+  if (!resp.ok) throw new Error('取图失败 HTTP ' + resp.status);
+  const blob = await resp.blob();
+  const type = blob.type || 'image/png';
+  const ext = /jpe?g/i.test(type) ? 'jpg' : /webp/i.test(type) ? 'webp' : 'png';
+  const file = new File([blob], 'pose_source.' + ext, { type });
+  return await w.importImageAsPose(file);
+}
+
+export async function openPoseStudio(opts = {}) {
   document.querySelectorAll('#' + MASK_ID).forEach((n) => n.remove());
 
   const w = await build();
@@ -179,6 +200,19 @@ export async function openPoseStudio() {
 
   // 方便调试：页面里取到当前实例
   window.__arkvPoseWidget = w;
+
+  // 姿势槽自动送图：等视图就绪后直接把这张图解析成人偶姿势
+  if (opts && opts.image && opts.autoImport !== false) {
+    autoImportImage(w, opts.image).catch((err) => {
+      console.error('[ARKV] 自动导入姿势图片失败', err);
+      if (w.showMessage) {
+        w.showMessage(
+          '自动导入失败：' + (err && err.message ? err.message : err) + '。可以点底部的「导入」手动选图。',
+          true
+        );
+      }
+    });
+  }
 
   return w;
 }

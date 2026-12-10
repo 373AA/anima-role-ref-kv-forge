@@ -402,6 +402,8 @@
   function clickApply(slot) {
     var id = APPLY_ID[slot];
     if (!id) return false;
+    // 图库选来的姿势不再自动弹 3D（用户已经挑好姿势图了），给提示脚本一个时间窗
+    if (slot === "pose") window.__arkvPoseFromGalleryUntil = Date.now() + 12000;
     var nodes = document.querySelectorAll("#" + id);
     var target = null;
     Array.prototype.forEach.call(nodes, function (n) {
