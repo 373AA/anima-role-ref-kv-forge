@@ -106,3 +106,18 @@ anima-role-ref-kv-forge/
 ## 建议的仓库 topics
 
 `forge-neo` `stable-diffusion` `anima` `comfyui` `pose-reference` `kv-injection`
+
+## 收录到 WebUI 扩展列表
+
+WebUI（A1111）与 Forge / Forge Neo 共用同一份扩展索引：
+[AUTOMATIC1111/stable-diffusion-webui-extensions](https://github.com/AUTOMATIC1111/stable-diffusion-webui-extensions)。
+Forge Neo 没有独立的索引仓库，要出现在「Extensions → Available」里，只能提交到这个仓库。
+
+已备好可直接提交的条目：[index-entry/anima-role-ref-kv.json](index-entry/anima-role-ref-kv.json)
+
+1. Fork 该仓库
+2. 把上面这个 json 放进 fork 的 `extensions/` 目录（文件名随意，用扩展名即可）
+3. 提 Pull Request，**目标分支选 `extensions`**（不是 master）
+4. 合并后由 GitHub Actions 自动汇编进 master 的 `index.json`，`added` 日期自动填充
+
+注意：不要直接改 `index.json`；扩展必须在本机能正常跑通才会被收录；审核不保证通过。
