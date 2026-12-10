@@ -1,0 +1,114 @@
+[
+  {
+    "id": "Fighting_A",
+    "name": "Fighting A",
+    "cat": "Fighting",
+    "json": "poses/Fighting_A.json",
+    "thumb": "poses/Fighting_A.webp"
+  },
+  {
+    "id": "Fighting_B",
+    "name": "Fighting B",
+    "cat": "Fighting",
+    "json": "poses/Fighting_B.json",
+    "thumb": "poses/Fighting_B.webp"
+  },
+  {
+    "id": "Fighting_C",
+    "name": "Fighting C",
+    "cat": "Fighting",
+    "json": "poses/Fighting_C.json",
+    "thumb": "poses/Fighting_C.webp"
+  },
+  {
+    "id": "Fighting_D",
+    "name": "Fighting D",
+    "cat": "Fighting",
+    "json": "poses/Fighting_D.json",
+    "thumb": "poses/Fighting_D.webp"
+  },
+  {
+    "id": "CloseUp_B",
+    "name": "CloseUp  B",
+    "cat": "Rest",
+    "json": "poses/CloseUp_B.json",
+    "thumb": "poses/CloseUp_B.webp"
+  },
+  {
+    "id": "CloseUp_C",
+    "name": "CloseUp  C",
+    "cat": "Rest",
+    "json": "poses/CloseUp_C.json",
+    "thumb": "poses/CloseUp_C.webp"
+  },
+  {
+    "id": "CloseUp_D",
+    "name": "CloseUp  D",
+    "cat": "Rest",
+    "json": "poses/CloseUp_D.json",
+    "thumb": "poses/CloseUp_D.webp"
+  },
+  {
+    "id": "CloseUp_A",
+    "name": "CloseUp A",
+    "cat": "Rest",
+    "json": "poses/CloseUp_A.json",
+    "thumb": "poses/CloseUp_A.webp"
+  },
+  {
+    "id": "Lying_A",
+    "name": "Lying A",
+    "cat": "Rest",
+    "json": "poses/Lying_A.json",
+    "thumb": "poses/Lying_A.webp"
+  },
+  {
+    "id": "Lying_B",
+    "name": "Lying B",
+    "cat": "Rest",
+    "json": "poses/Lying_B.json",
+    "thumb": "poses/Lying_B.webp"
+  },
+  {
+    "id": "Lying_C",
+    "name": "Lying C",
+    "cat": "Rest",
+    "json": "poses/Lying_C.json",
+    "thumb": "poses/Lying_C.webp"
+  },
+  {
+    "id": "Lying_D",
+    "name": "Lying D",
+    "cat": "Rest",
+    "json": "poses/Lying_D.json",
+    "thumb": "poses/Lying_D.webp"
+  },
+  {
+    "id": "Standing_A",
+    "name": "Standing A",
+    "cat": "Standing",
+    "json": "poses/Standing_A.json",
+    "thumb": "poses/Standing_A.webp"
+  },
+  {
+    "id": "Standing_B",
+    "name": "Standing B",
+    "cat": "Standing",
+    "json": "poses/Standing_B.json",
+    "thumb": "poses/Standing_B.webp"
+  },
+  {
+    "id": "Standing_C",
+    "name": "Standing C",
+    "cat": "Standing",
+    "json": "poses/Standing_C.json",
+    "thumb": "poses/Standing_C.webp"
+  },
+  {
+    "id": "Standing_D",
+    "name": "Standing D",
+    "cat": "Standing",
+    "json": "poses/Standing_D.json",
+    "thumb": "poses/Standing_D.webp"
+  }
+]

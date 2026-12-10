@@ -4,9 +4,17 @@ __pycache__/
 *.safetensors
 *.ckpt
 *.pth
+*.part
 
 # 本机私有路径配置（含个人目录，不公开）
 arkv/local_paths.py
+
+# 模型权重下载目录（不随包分发，见 arkv/MODELS.md）
+arkv/models/
+
+# 用户姿势库（导出产物）与导出缓存
+arkv/pose_library/
+arkv/cache/
 
 # 本地测试产物
 _arkv_out/
@@ -14,6 +22,14 @@ ui_shots/
 *.png
 *.jpg
 *.webp
+
+# 例外：随包分发的必需素材必须提交
+#   白模皮肤贴图 / 姿势库缩略图 / MakeHuman 缩略图
+!arkv/client/pose3d/poses/*.webp
+!arkv/client/pose3d/textures/*.png
+!arkv/character_data/**/*.png
+#   torchmetrics 自带的 LPIPS 小权重（24 KB，避免导入时报缺文件）
+!arkv/_vendor/**/lpips_models/*.pth
 
 # 系统
 .DS_Store

@@ -490,6 +490,8 @@ def register_routes():
         return JSONResponse({"started": started, "pulling": STATE["pulling"]})
 
     CLIENT_JS = os.path.join(os.path.dirname(os.path.abspath(__file__)), "client", "gallery.js")
+    POSE_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "client", "pose3d")
+    POSE_CACHE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "cache")
 
     async def api_client_js():
         """选图器实现本体：每次从磁盘实时读，禁缓存。
@@ -511,23 +513,218 @@ def register_routes():
             },
         )
 
+    POSE_MIME = {
+        ".js": "application/javascript; charset=utf-8",
+        ".mjs": "application/javascript; charset=utf-8",
+        ".json": "application/json; charset=utf-8",
+        ".webp": "image/webp",
+        ".png": "image/png",
+        ".jpg": "image/jpeg",
+        ".jpeg": "image/jpeg",
+    }
+
+    async def api_pose_file(file_path: str):
+        """Pose Studio 的静态资源：内核实现在根目录，姿势库在 poses/ 子目录。
+
+        允许子目录，但用 realpath 夹在 POSE_DIR 内，防止目录穿越。
+        """
+        rel = (file_path or "").replace("\\", "/").strip("/")
+        if not rel or any(part in ("", ".", "..") for part in rel.split("/")):
+            raise HTTPException(status_code=403, detail="非法路径")
+        root = os.path.realpath(POSE_DIR)
+        target = os.path.realpath(os.path.join(root, rel.replace("/", os.sep)))
+        if target != root and not target.startswith(root + os.sep):
+            raise HTTPException(status_code=403, detail="越界路径")
+        ext = os.path.splitext(target)[1].lower()
+        mime = POSE_MIME.get(ext)
+        if not mime:
+            raise HTTPException(status_code=403, detail="不支持的扩展名")
+        if not os.path.isfile(target):
+            raise HTTPException(status_code=404, detail="文件不存在")
+        if mime.startswith("image/"):
+            with open(target, "rb") as fh:
+                body = fh.read()
+        else:
+            with open(target, "r", encoding="utf-8") as fh:
+                body = fh.read()
+        return Response(
+            content=body,
+            media_type=mime,
+            headers={
+                "Cache-Control": "no-store" if ext in (".js", ".mjs") else "public, max-age=3600"
+            },
+        )
+
+    async def api_pose_save(request: Request):
+        """接收 Pose Studio 导出的 PNG(dataURL)，落到 cache 并登记为姿势槽素材。"""
+        try:
+            data = await request.json()
+        except Exception:
+            raise HTTPException(status_code=400, detail="请求体不是合法 JSON")
+        uri = str(data.get("dataUrl") or "")
+        if not uri.startswith("data:image"):
+            raise HTTPException(status_code=400, detail="缺少 dataUrl")
+        slot = str(data.get("slot") or "pose")
+        if slot not in {"role", "pose", "costume"}:
+            raise HTTPException(status_code=400, detail="未知槽位")
+        try:
+            import base64
+            raw = base64.b64decode(uri.split(",", 1)[-1])
+        except Exception as exc:
+            raise HTTPException(status_code=400, detail=f"PNG 解码失败：{exc}")
+
+        os.makedirs(POSE_CACHE, exist_ok=True)
+        name = "pose_{0}.png".format(int(time.time() * 1000))
+        path = os.path.join(POSE_CACHE, name)
+        with open(path, "wb") as fh:
+            fh.write(raw)
+        STATE["selected"][slot] = {
+            "id": name,
+            "name": "Pose Studio 白模 {0}×{1}".format(data.get("width") or 0, data.get("height") or 0),
+            "abs_path": path,
+            "selected_view": data.get("style") or "clay",
+        }
+        log("Pose Studio 导出 → {0}（{1} 字节）".format(path, len(raw)))
+        return JSONResponse({"ok": True, "path": path, "name": name})
+
+    async def api_character_preview(request: Request):
+        """体型滑块实时重建网格（MakeHuman 求解，首次调用会加载 117MB 数据）。"""
+        try:
+            params = await request.json()
+        except Exception:
+            params = {}
+        if not isinstance(params, dict):
+            params = {}
+        try:
+            from .character_api import build_preview
+
+            data = build_preview(params)
+        except Exception as exc:  # 数据缺失/求解失败都要把原因带回前端
+            log("角色网格求解失败：{0}".format(exc))
+            return JSONResponse({"error": str(exc)}, status_code=500)
+        return JSONResponse(data)
+
+    async def api_pose_lib_list():
+        from . import pose_library_api as lib
+
+        return JSONResponse(lib.list_poses())
+
+    async def api_pose_lib_get(name: str, repository: str = "", category: str = ""):
+        from . import pose_library_api as lib
+
+        data = lib.read_pose(name, repository, category)
+        if data.get("status") == "error":
+            raise HTTPException(status_code=404, detail=data.get("message"))
+        return JSONResponse(data)
+
+    async def api_pose_lib_preview(name: str, repository: str = ""):
+        from . import pose_library_api as lib
+
+        path = lib.preview_path(name, repository)
+        if not path:
+            raise HTTPException(status_code=404, detail="没有缩略图")
+        with open(path, "rb") as fh:
+            body = fh.read()
+        # 内置是 webp，用户保存的是 png，按扩展名给 media type
+        ext = os.path.splitext(path)[1].lower()
+        media = {
+            ".png": "image/png",
+            ".jpg": "image/jpeg",
+            ".jpeg": "image/jpeg",
+            ".webp": "image/webp",
+        }.get(ext, "application/octet-stream")
+        return Response(
+            content=body,
+            media_type=media,
+            headers={"Cache-Control": "public, max-age=3600"},
+        )
+
+    async def api_pose_lib_save(request: Request):
+        from . import pose_library_api as lib
+
+        try:
+            payload = await request.json()
+        except Exception:
+            raise HTTPException(status_code=400, detail="请求体不是合法 JSON")
+        if not isinstance(payload, dict):
+            payload = {}
+        return JSONResponse(lib.save_pose(payload))
+
+    async def api_pose_lib_delete(name: str, repository: str = ""):
+        from . import pose_library_api as lib
+
+        return JSONResponse(lib.delete_pose(name, repository))
+
+    async def api_pose_lib_repos():
+        from . import pose_library_api as lib
+
+        return JSONResponse(lib.list_repositories())
+
+    async def api_pose_lib_noop():
+        """仓库同步类接口：本地模式下没有远端可拉，直接回“未启动”。"""
+        return JSONResponse({"status": "success", "started": False, "running": False})
+
+    # ---- 姿势解析服务（SAM 3D Body / OpenPose），按需拉起独立子进程 ----
+    async def api_sam3d_status():
+        import asyncio
+
+        from . import sam3d_launcher as launcher
+
+        return JSONResponse(await asyncio.to_thread(launcher.status))
+
+    async def api_sam3d_ensure():
+        import asyncio
+
+        from . import sam3d_launcher as launcher
+
+        return JSONResponse(await asyncio.to_thread(launcher.ensure, 120))
+
+    async def api_sam3d_shutdown():
+        import asyncio
+
+        from . import sam3d_launcher as launcher
+
+        return JSONResponse(await asyncio.to_thread(launcher.shutdown))
+
     def on_app_called(demo, app):
         routes = [
-            ("/arkv/gallery/meta", api_meta),
-            ("/arkv/gallery/items", api_items),
-            ("/arkv/gallery/file", api_file),
-            ("/arkv/gallery/state", api_state),
-            ("/arkv/gallery/select", api_select),
-            ("/arkv/gallery/refresh", api_refresh),
-            ("/arkv/gallery/gitpull", api_gitpull),
-            ("/arkv/gallery/client.js", api_client_js),
+            ("/arkv/gallery/meta", api_meta, "GET"),
+            ("/arkv/gallery/items", api_items, "GET"),
+            ("/arkv/gallery/file", api_file, "GET"),
+            ("/arkv/gallery/state", api_state, "GET"),
+            ("/arkv/gallery/select", api_select, "POST"),
+            ("/arkv/gallery/refresh", api_refresh, "POST"),
+            ("/arkv/gallery/gitpull", api_gitpull, "POST"),
+            ("/arkv/gallery/client.js", api_client_js, "GET"),
+            ("/arkv/pose3d/{file_path:path}", api_pose_file, "GET"),
+            ("/arkv/pose/save", api_pose_save, "POST"),
+            ("/arkv/character_studio/update_preview", api_character_preview, "POST"),
+            ("/arkv/pose_library/list", api_pose_lib_list, "GET"),
+            ("/arkv/pose_library/get/{name}", api_pose_lib_get, "GET"),
+            ("/arkv/pose_library/preview/{name}", api_pose_lib_preview, "GET"),
+            ("/arkv/pose_library/save", api_pose_lib_save, "POST"),
+            ("/arkv/pose_library/delete/{name}", api_pose_lib_delete, "DELETE"),
+            ("/arkv/pose_library/repositories", api_pose_lib_repos, "GET"),
+            ("/arkv/pose_library/repositories/auto_refresh", api_pose_lib_noop, "POST"),
+            ("/arkv/pose_library/repositories/refresh", api_pose_lib_noop, "POST"),
+            # 原版 Pose Studio 的节点同步会打这个地址（ComfyUI 侧用来回传截图），
+            # Forge 没有节点可同步，这里接一个空实现，避免控制台里一堆 404。
+            ("/arkv/pose_sync/upload_capture", api_pose_lib_noop, "POST"),
+            # 姿势解析服务（图片 → 姿势），SAM 3D Body 与 OpenPose 两条链路
+            ("/arkv/sam3d/service", api_sam3d_status, "GET"),
+            ("/arkv/sam3d/service/ensure", api_sam3d_ensure, "POST"),
+            ("/arkv/sam3d/service/shutdown", api_sam3d_shutdown, "POST"),
         ]
         added = 0
-        for path, endpoint in routes:
-            method = "POST" if path.rsplit("/", 1)[-1] in {"select", "refresh", "gitpull"} else "GET"
+        for path, endpoint, method in routes:
             try:
                 app.add_api_route(path, endpoint, methods=[method])
                 added += 1
+                # 姿势库在 <img src> 里直接拼 /vnccs/... ，fetch 改写管不到图片，
+                # 这里给同一批接口再挂一份 /vnccs/ 别名。
+                if path.startswith("/arkv/pose_library/"):
+                    alias = "/vnccs/" + path[len("/arkv/"):]
+                    app.add_api_route(alias, endpoint, methods=[method])
             except Exception as exc:
                 log(f"路由 {path} 注册失败：{exc}")
         log(f"图库路由已注册 {added}/{len(routes)}")
@@ -551,6 +748,10 @@ def selected_image_path(slot):
     item = STATE["selected"].get(slot)
     if not item:
         return None
+    # Pose Studio 导出的白模等外部产物直接给绝对路径
+    direct = item.get("abs_path")
+    if direct and os.path.isfile(direct):
+        return direct
     rel = item.get("full_depth") if item.get("selected_view") == "depth" else item.get("full")
     if not rel:
         rel = item.get("thumb")

@@ -1,0 +1,10 @@
+{
+  "port": 8199,
+  "host": "127.0.0.1",
+  "python": "",
+  "simpai_root": "",
+  "vnccs_root": "",
+  "models_root": "",
+  "hf_endpoint": "https://hf-mirror.com",
+  "idle_timeout_minutes": 20
+}

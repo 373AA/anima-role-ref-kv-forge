@@ -23,6 +23,15 @@
       console.warn("[ARKV] 选图器脚本加载失败：/arkv/gallery/client.js");
     };
     (document.head || document.documentElement).appendChild(s);
+
+    // 姿势槽来源提示：外部图 → 建议改用白模
+    var h = document.createElement("script");
+    h.src = "/arkv/pose3d/pose_hint.js?t=" + Date.now();
+    h.async = false;
+    h.onerror = function () {
+      console.warn("[ARKV] 姿势槽提示脚本加载失败");
+    };
+    (document.head || document.documentElement).appendChild(h);
   }
 
   if (document.readyState === "loading") {
@@ -30,4 +39,16 @@
   } else {
     inject();
   }
+
+  /* Pose Studio（3D 白模）入口。
+   * 用动态 import 加载 ES module，避免在普通 script 里写 import 语法。
+   * 与选图器同理，加时间戳防缓存。 */
+  window.arkvOpenPoseStudio = function () {
+    import("/arkv/pose3d/pose_studio_mount.js?t=" + Date.now())
+      .then(function (mod) { return mod.openPoseStudio(); })
+      .catch(function (err) {
+        console.error("[ARKV] Pose Studio 加载失败", err);
+        alert("Pose Studio 加载失败：" + (err && err.message ? err.message : err));
+      });
+  };
 })();

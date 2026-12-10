@@ -225,7 +225,8 @@ def _patch_attention():
             if record is not None:
                 record[idx] = (k.detach(), v.detach())
             ref_kv = STATE.get("ref_kv")
-            if ref_kv is not None and idx < len(ref_kv):
+            # 某一层可能是 None：表示该 block 不注入参考（用于分层注入）
+            if ref_kv is not None and idx < len(ref_kv) and ref_kv[idx] is not None:
                 rk, rv = ref_kv[idx]
                 if rk.device != k.device:
                     rk, rv = rk.to(k.device), rv.to(k.device)
@@ -551,8 +552,13 @@ class Script(scripts.Script):
                     role_btn = gr.Button("🎨 从图库选人像")
                 with gr.Column(min_width=180):
                     pose_image = gr.Image(type="pil", label="② 姿势槽（姿势流 · 可切深度图）", height=280,
-                                          interactive=True, elem_classes=["arkv-slot"])
-                    pose_btn = gr.Button("🎨 从图库选姿势")
+                                          interactive=True, elem_classes=["arkv-slot"],
+                                          elem_id="arkv_pose_image")
+                    with gr.Row():
+                        pose_btn = gr.Button("🎨 从图库选姿势", scale=1)
+                        pose3d_btn = gr.Button("🧍 3D 摆姿势", scale=1)
+                    # 前端往这里塞提示条：姿势槽里是外部图时，问一句要不要改用白模
+                    gr.HTML("", elem_id="arkv_pose_hint")
             with gr.Row():
                 costume_text = gr.Textbox(
                     label="③ 服装槽（英文关键词 → 进提示词，不进 KV）",
@@ -583,6 +589,10 @@ class Script(scripts.Script):
 
         role_btn.click(None, [], [], js="() => { window.arkvOpenGallery('role'); }")
         pose_btn.click(None, [], [], js="() => { window.arkvOpenGallery('pose'); }")
+        pose3d_btn.click(None, [], [], js=(
+            "() => { if (window.arkvOpenPoseStudio) { window.arkvOpenPoseStudio(); }"
+            " else { alert('Pose Studio 还没加载，刷新页面再试'); } }"
+        ))
         costume_btn.click(None, [], [], js="() => { window.arkvOpenGallery('costume'); }")
 
         apply_role.click(_apply_role, [], [ref_image, recipe_text])
@@ -654,6 +664,40 @@ def _script_error_catch(stage):
         STATE["message"] = f"{stage} 异常：{exc}"
 
 
+def _pose_block_depth(total):
+    """姿势流注入到第几块为止。DiT 浅层管几何、深层管语义纹理，截断可削掉发型/发色。"""
+    try:
+        value = int(getattr(shared.opts, "arkv_pose_block_depth", 28))
+    except Exception:
+        value = 28
+    if total <= 0:
+        return 0
+    return max(1, min(value, total))
+
+
+def _merge_ref_kv(role_kv, pose_kv, pose_depth):
+    """按 block 合并两路参考；长度取两者较大值，某层两路都没有时为 None（该层不注入）。"""
+    n = max(len(role_kv or []), len(pose_kv or []))
+    merged = []
+    for i in range(n):
+        ks, vs = [], []
+        if role_kv is not None and i < len(role_kv):
+            rk, rv = role_kv[i]
+            ks.append(rk)
+            vs.append(rv)
+        if pose_kv is not None and i < pose_depth:
+            pk, pv = pose_kv[i]
+            ks.append(pk)
+            vs.append(pv)
+        if not ks:
+            merged.append(None)
+        elif len(ks) == 1:
+            merged.append((ks[0], vs[0]))
+        else:
+            merged.append((torch.cat(ks, dim=1), torch.cat(vs, dim=1)))
+    return merged
+
+
 def _run_core(p, net, ref_image, pose_image, adapter, strength, megapixels):
     if net is None:
         STATE["message"] = "当前模型不是 Anima，跳过"
@@ -703,24 +747,24 @@ def _run_core(p, net, ref_image, pose_image, adapter, strength, megapixels):
         if pose_latent is not None else None
     )
 
+    pose_depth = _pose_block_depth(len(pose_kv) if pose_kv is not None else 0)
+    ref_kv = _merge_ref_kv(role_kv, pose_kv, pose_depth)
+    total_blocks = len(pose_kv) if pose_kv is not None else len(role_kv or [])
+
     if role_kv is not None and pose_kv is not None:
-        ref_kv = [
-            (torch.cat([rk, pk], dim=1), torch.cat([rv, pv], dim=1))
-            for (rk, rv), (pk, pv) in zip(role_kv, pose_kv)
-        ]
-        note = "人像+姿势"
+        note = "人像+姿势" if pose_depth >= total_blocks else f"人像+姿势（姿势只注入前 {pose_depth}/{total_blocks} 块）"
     elif role_kv is not None:
-        ref_kv = role_kv
         note = "仅人像"
     else:
         # 只给姿势：不注入任何身份信息，外观完全交给提示词
         # 姿势流走 frame 20 空间坐标，只提供几何位置，适合"固定角色 + 控姿态"的用法
-        ref_kv = pose_kv
-        note = "仅姿势（外观由提示词决定）"
+        note = "仅姿势（外观由提示词决定）" if pose_depth >= total_blocks else f"仅姿势（只注入前 {pose_depth}/{total_blocks} 块）"
 
-    STATE.update(enabled=True, ref_kv=[(k.cpu(), v.cpu()) for k, v in ref_kv],
+    active = sum(1 for kv in ref_kv if kv is not None)
+    STATE.update(enabled=True,
+                 ref_kv=[None if kv is None else (kv[0].cpu(), kv[1].cpu()) for kv in ref_kv],
                  adapter_path=adapter_path, applied=applied,
-                 message=f"参考就绪（{note}）：{len(ref_kv)} 块，{applied} 层 LoRA")
+                 message=f"参考就绪（{note}）：{active}/{len(ref_kv)} 块，{applied} 层 LoRA")
     log(STATE["message"])
 
 
@@ -777,6 +821,9 @@ try:
             "anima-role-ref-kv-v3.1.safetensors", "Adapter 文件名（models/Lora）", section=section))
         shared.opts.add_option("anima_refkv_strength", shared.OptionInfo(
             1.0, "强度", gr.Slider, {"minimum": 0.0, "maximum": 2.0, "step": 0.05}, section=section))
+        shared.opts.add_option("arkv_pose_block_depth", shared.OptionInfo(
+            28, "姿势流注入块数（越小越只留几何，越大越会把发型/发色带进画面）",
+            gr.Slider, {"minimum": 1, "maximum": 28, "step": 1}, section=section))
         shared.opts.add_option("anima_refkv_mp", shared.OptionInfo(
             0.5625, "参考面积上限（MP）", gr.Slider, {"minimum": 0.1, "maximum": 2.0, "step": 0.01}, section=section))
 
