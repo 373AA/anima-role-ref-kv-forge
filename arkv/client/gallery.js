@@ -1,0 +1,515 @@
+/* Anima 角色配方 · 图库选图器
+ *
+ * 对齐 ai-pose-gallery-zh Web Studio 的选图流程：
+ *   三库切换（姿势 / 服装 / 人像）→ 白模·深度双视图 → 分类筛选 → 中文搜索 → 点选回填槽位
+ *
+ * 与 Gradio 的桥接：
+ *   选中后 POST /arkv/gallery/select 让后端记住槽位，再点一下隐藏的 apply 按钮，
+ *   由 Python 回调把素材读成图片回填到 Image 组件。
+ */
+(function () {
+  // 版本标记：改完刷新页面，可在控制台确认当前跑的是哪一份
+  window.__arkvClientBuild = "arkv-gallery@2026-12-10";
+  if (window.__arkvGalleryLoaded) return;
+  window.__arkvGalleryLoaded = true;
+
+  var API = "/arkv/gallery";
+  var KIND_BY_SLOT = { role: "portrait", pose: "pose", costume: "costume" };
+  var SLOT_LABEL = { role: "人像槽", pose: "姿势槽", costume: "服装槽" };
+  var APPLY_ID = { role: "arkv_apply_role", pose: "arkv_apply_pose", costume: "arkv_apply_costume" };
+  var KIND_LABEL = { pose: "姿势", costume: "服装", portrait: "人像" };
+  var FACET_LABEL = { series: "体系", cat: "分类", extra: "细分" };
+
+  var S = {
+    slot: "pose",
+    kind: "pose",
+    view: "model",
+    series: "",
+    cat: "",
+    extra: "",
+    q: "",
+    offset: 0,
+    limit: 60,
+    total: 0,
+    loading: false,
+    meta: null,
+    root: null,
+  };
+
+  var el = {};
+
+  function h(tag, cls, text) {
+    var node = document.createElement(tag);
+    if (cls) node.className = cls;
+    if (text !== undefined) node.textContent = text;
+    return node;
+  }
+
+  function injectStyle() {
+    if (document.getElementById("arkv-style")) return;
+    var css = document.createElement("style");
+    css.id = "arkv-style";
+    css.textContent = [
+      ".arkv-hidden{display:none !important}",
+      "#arkv-mask{position:fixed;inset:0;z-index:99999;background:rgba(8,10,16,.82);backdrop-filter:blur(6px);display:flex;align-items:center;justify-content:center;font-family:inherit}",
+      "#arkv-mask.arkv-off{display:none}",
+      ".arkv-panel{width:min(1400px,94vw);height:min(880px,92vh);display:flex;flex-direction:column;background:#15171d;border:1px solid #2c3040;border-radius:14px;box-shadow:0 24px 80px rgba(0,0,0,.6);overflow:hidden;color:#e6e8ef}",
+      ".arkv-head{display:flex;align-items:center;gap:10px;padding:12px 16px;border-bottom:1px solid #262a36;flex-wrap:wrap}",
+      ".arkv-title{font-size:15px;font-weight:600;letter-spacing:.3px}",
+      ".arkv-tabs{display:flex;gap:6px;margin-left:8px}",
+      ".arkv-tab{padding:5px 14px;border-radius:999px;border:1px solid #333a4a;background:#1b1e27;color:#aeb4c4;cursor:pointer;font-size:13px}",
+      ".arkv-tab.arkv-on{background:#3b6cf6;border-color:#3b6cf6;color:#fff}",
+      ".arkv-view{margin-left:auto;display:flex;align-items:center;gap:6px;font-size:12px;color:#9aa1b3}",
+      ".arkv-view select,.arkv-filters select,.arkv-search input{background:#1b1e27;border:1px solid #333a4a;color:#e6e8ef;border-radius:8px;padding:5px 8px;font-size:13px;outline:none}",
+      ".arkv-filters{display:flex;gap:8px;padding:10px 16px;border-bottom:1px solid #22252f;flex-wrap:wrap;align-items:center}",
+      ".arkv-filters select{min-width:130px;max-width:230px}",
+      ".arkv-search{flex:1;min-width:180px;display:flex}",
+      ".arkv-search input{width:100%}",
+      ".arkv-count{font-size:12px;color:#8b93a6;white-space:nowrap}",
+      ".arkv-grid{flex:1;min-height:0;overflow-y:auto;padding:12px 16px 20px;display:grid;grid-template-columns:repeat(auto-fill,minmax(clamp(118px,10.5vw,178px),1fr));grid-auto-rows:max-content;gap:12px;align-content:start;align-items:start}",
+      ".arkv-card{background:#1b1e27;border:1px solid #2a2f3d;border-radius:10px;overflow:hidden;cursor:pointer;transition:transform .12s,border-color .12s;display:flex;flex-direction:column;min-height:0}",
+      ".arkv-card:hover{transform:translateY(-2px);border-color:#3b6cf6}",
+      ".arkv-card img{width:100%;height:auto;aspect-ratio:3/4;object-fit:contain;flex:0 0 auto;background:#0f1116;display:block}",
+      ".arkv-cap{padding:5px 7px;font-size:11px;line-height:1.35;color:#c3c9d8;display:-webkit-box;-webkit-line-clamp:2;-webkit-box-orient:vertical;overflow:hidden}",
+      ".arkv-cap b{display:block;color:#8f97aa;font-weight:400;font-size:10px}",
+      ".arkv-empty{padding:40px;text-align:center;color:#8b93a6;font-size:13px;grid-column:1/-1}",
+      ".arkv-foot{display:flex;align-items:center;gap:10px;padding:10px 16px;border-top:1px solid #262a36;font-size:12px;color:#8b93a6}",
+      ".arkv-btn{padding:6px 14px;border-radius:8px;border:1px solid #333a4a;background:#1b1e27;color:#dfe3ee;cursor:pointer;font-size:12px}",
+      ".arkv-btn:hover{border-color:#4d5568}",
+      ".arkv-btn.arkv-primary{background:#3b6cf6;border-color:#3b6cf6;color:#fff}",
+      ".arkv-spacer{flex:1}",
+      ".arkv-toast{position:fixed;left:50%;bottom:56px;transform:translateX(-50%);background:#1f2430;border:1px solid #3a4256;color:#e6e8ef;padding:9px 18px;border-radius:10px;font-size:13px;z-index:100001;box-shadow:0 10px 30px rgba(0,0,0,.5)}",
+      ".arkv-spin{display:inline-block;width:12px;height:12px;border:2px solid #4d5568;border-top-color:#3b6cf6;border-radius:50%;animation:arkv-r .7s linear infinite;vertical-align:-2px;margin-right:6px}",
+      "@keyframes arkv-r{to{transform:rotate(360deg)}}",
+      "@media (max-width:900px){.arkv-panel{width:97vw;height:94vh}.arkv-grid{grid-template-columns:repeat(auto-fill,minmax(104px,1fr));gap:8px;padding:10px}.arkv-filters{padding:8px 10px;gap:6px}.arkv-filters select{min-width:92px;font-size:12px}}",
+      "@media (max-height:620px){.arkv-panel{height:96vh}.arkv-head{padding:8px 12px}.arkv-filters{padding:6px 12px}.arkv-card img{aspect-ratio:1/1}}",
+      "@media (min-width:1700px){.arkv-panel{width:min(1600px,92vw)}}",
+      ".arkv-tipbox{position:fixed;left:0;top:0;z-index:100003;max-width:460px;background:#252a37;border:1px solid #3f4759;color:#e8ebf3;padding:7px 11px;border-radius:9px;font-size:12px;line-height:1.55;pointer-events:none;opacity:0;transition:opacity .1s;box-shadow:0 8px 24px rgba(0,0,0,.55);white-space:pre-wrap;word-break:break-word}",
+      ".arkv-tipbox.arkv-on{opacity:1}",
+    ].join("\n");
+    document.head.appendChild(css);
+  }
+
+  function toast(msg, ms) {
+    var t = document.querySelector(".arkv-toast");
+    if (t) t.remove();
+    t = h("div", "arkv-toast", msg);
+    document.body.appendChild(t);
+    setTimeout(function () {
+      t.remove();
+    }, ms || 2200);
+  }
+
+  function tipEl() {
+    var t = document.querySelector(".arkv-tipbox");
+    if (!t) {
+      t = h("div", "arkv-tipbox");
+      document.body.appendChild(t);
+      window.addEventListener("scroll", hideTip, true);
+    }
+    return t;
+  }
+
+  function showTip(text, ev) {
+    var t = tipEl();
+    t.textContent = text;
+    t.style.left = "0px";
+    t.style.top = "0px";
+    t.classList.add("arkv-on");
+    moveTip(ev);
+  }
+
+  function moveTip(ev) {
+    var t = document.querySelector(".arkv-tipbox");
+    if (!t || !t.classList.contains("arkv-on") || !ev) return;
+    var pad = 14;
+    var r = t.getBoundingClientRect();
+    var x = ev.clientX + pad;
+    var y = ev.clientY + pad;
+    if (x + r.width > window.innerWidth - 8) x = ev.clientX - r.width - pad;
+    if (y + r.height > window.innerHeight - 8) y = ev.clientY - r.height - pad;
+    if (x < 8) x = 8;
+    if (y < 8) y = 8;
+    t.style.left = x + "px";
+    t.style.top = y + "px";
+  }
+
+  function hideTip() {
+    var t = document.querySelector(".arkv-tipbox");
+    if (t) t.classList.remove("arkv-on");
+  }
+
+  function tipText(item) {
+    var meta = [item.series, item.cat, item.extra].filter(Boolean).join(" / ");
+    var name = (item.code ? item.code + " · " : "") + (item.name || "");
+    var lines = [];
+    if (meta) lines.push("〔" + meta + "〕");
+    if (name) lines.push(name);
+    if (item.prompt) lines.push("关键词：" + item.prompt);
+    lines.push("ID：" + item.id);
+    return lines.join("\n");
+  }
+
+  function build() {
+    if (el.mask) return;
+    el.mask = h("div");
+    el.mask.id = "arkv-mask";
+    el.mask.className = "arkv-off";
+    el.mask.addEventListener("click", function (ev) {
+      if (ev.target === el.mask) close();
+    });
+
+    var panel = h("div", "arkv-panel");
+
+    var head = h("div", "arkv-head");
+    el.title = h("div", "arkv-title", "图库选图");
+    head.appendChild(el.title);
+
+    var tabs = h("div", "arkv-tabs");
+    ["pose", "costume", "portrait"].forEach(function (kind) {
+      var b = h("button", "arkv-tab", KIND_LABEL[kind]);
+      b.dataset.kind = kind;
+      b.onclick = function () {
+        setKind(kind);
+      };
+      tabs.appendChild(b);
+    });
+    head.appendChild(tabs);
+
+    var view = h("div", "arkv-view");
+    view.appendChild(h("span", null, "视图"));
+    el.viewSel = h("select");
+    [
+      ["model", "素体白模"],
+      ["depth", "深度图 Depth"],
+    ].forEach(function (pair) {
+      var o = h("option", null, pair[1]);
+      o.value = pair[0];
+      el.viewSel.appendChild(o);
+    });
+    el.viewSel.onchange = function () {
+      S.view = el.viewSel.value;
+      reload();
+    };
+    view.appendChild(el.viewSel);
+    head.appendChild(view);
+    panel.appendChild(head);
+
+    var filters = h("div", "arkv-filters");
+    el.seriesSel = h("select");
+    el.catSel = h("select");
+    el.extraSel = h("select");
+    [el.seriesSel, el.catSel, el.extraSel].forEach(function (sel, idx) {
+      var key = ["series", "cat", "extra"][idx];
+      sel.onchange = function () {
+        S[key] = sel.value;
+        if (key === "series") {
+          S.cat = "";
+          S.extra = "";
+        }
+        if (key === "cat") S.extra = "";
+        fillFilters();
+        reload();
+      };
+      filters.appendChild(sel);
+    });
+
+    var search = h("div", "arkv-search");
+    el.q = h("input");
+    el.q.type = "search";
+    el.q.placeholder = "中文搜索：叉腰 / 弓步 / 女仆 / 短发 …";
+    var timer = null;
+    el.q.oninput = function () {
+      clearTimeout(timer);
+      timer = setTimeout(function () {
+        S.q = el.q.value;
+        reload();
+      }, 280);
+    };
+    search.appendChild(el.q);
+    filters.appendChild(search);
+
+    el.count = h("div", "arkv-count", "");
+    filters.appendChild(el.count);
+    panel.appendChild(filters);
+
+    el.grid = h("div", "arkv-grid");
+    el.grid.addEventListener("scroll", function () {
+      if (S.loading) return;
+      if (el.grid.scrollTop + el.grid.clientHeight >= el.grid.scrollHeight - 320) {
+        load(true);
+      }
+    });
+    panel.appendChild(el.grid);
+
+    var foot = h("div", "arkv-foot");
+    el.status = h("div", null, "");
+    foot.appendChild(el.status);
+    foot.appendChild(h("div", "arkv-spacer"));
+    el.pullBtn = h("button", "arkv-btn", "同步图库（git pull）");
+    el.pullBtn.onclick = pull;
+    foot.appendChild(el.pullBtn);
+    var closeBtn = h("button", "arkv-btn arkv-primary", "关闭");
+    closeBtn.onclick = close;
+    foot.appendChild(closeBtn);
+    panel.appendChild(foot);
+
+    el.mask.appendChild(panel);
+    document.body.appendChild(el.mask);
+  }
+
+  function setKind(kind) {
+    S.kind = kind;
+    S.series = "";
+    S.cat = "";
+    S.extra = "";
+    el.viewSel.disabled = kind !== "pose";
+    el.viewSel.parentElement.style.opacity = kind === "pose" ? "1" : ".45";
+    Array.prototype.forEach.call(el.mask.querySelectorAll(".arkv-tab"), function (b) {
+      b.classList.toggle("arkv-on", b.dataset.kind === kind);
+    });
+    fillFilters();
+    reload();
+  }
+
+  function fillFilters() {
+    var facets = (S.meta && S.meta.facets && S.meta.facets[S.kind]) || {};
+    var pairs = [
+      [el.seriesSel, "series", "全部体系"],
+      [el.catSel, "cat", "全部分类"],
+      [el.extraSel, "extra", "全部细分"],
+    ];
+    pairs.forEach(function (p) {
+      var sel = p[0];
+      var key = p[1];
+      sel.innerHTML = "";
+      var all = h("option", null, p[2]);
+      all.value = "";
+      sel.appendChild(all);
+      (facets[key] || []).forEach(function (v) {
+        var o = h("option", null, v);
+        o.value = v;
+        sel.appendChild(o);
+      });
+      sel.value = S[key] || "";
+      sel.style.display = (facets[key] || []).length ? "" : "none";
+    });
+  }
+
+  function reload() {
+    S.offset = 0;
+    S.total = 0;
+    el.grid.innerHTML = "";
+    load(false);
+  }
+
+  function load(append) {
+    if (S.loading) return;
+    S.loading = true;
+    if (!append) {
+      el.grid.innerHTML = "";
+      var tip = h("div", "arkv-empty");
+      tip.innerHTML = '<span class="arkv-spin"></span>加载中…';
+      el.grid.appendChild(tip);
+    }
+    el.status.innerHTML = '<span class="arkv-spin"></span>读取索引';
+    var qs = new URLSearchParams({
+      kind: S.kind,
+      series: S.series,
+      cat: S.cat,
+      extra: S.extra,
+      q: S.q,
+      view: S.view,
+      offset: String(S.offset),
+      limit: String(S.limit),
+    });
+    fetch(API + "/items?" + qs.toString())
+      .then(function (r) {
+        if (!r.ok) throw new Error("HTTP " + r.status);
+        return r.json();
+      })
+      .then(function (data) {
+        S.total = data.total;
+        S.offset = data.offset + data.items.length;
+        if (!append) el.grid.innerHTML = "";
+        if (!data.items.length && !append) {
+          var empty = h("div", "arkv-empty", S.q ? "没有匹配的素材，换个关键词试试" : "这个分类下没有素材");
+          el.grid.appendChild(empty);
+        }
+        data.items.forEach(function (item) {
+          el.grid.appendChild(card(item));
+        });
+        el.count.textContent = S.total + " 张";
+        el.status.textContent =
+          "已显示 " + Math.min(S.offset, S.total) + " / " + S.total + " 张" + (S.meta && S.meta.root ? "　镜像：" + S.meta.root : "");
+        el.pullBtn.textContent = S.meta && S.meta.pulling ? "同步中…" : "同步图库（git pull）";
+      })
+      .catch(function (err) {
+        el.grid.innerHTML = "";
+        el.grid.appendChild(h("div", "arkv-empty", "加载失败：" + err.message));
+        el.status.textContent = "";
+      })
+      .finally(function () {
+        S.loading = false;
+      });
+  }
+
+  function card(item) {
+    var c = h("div", "arkv-card");
+    var img = document.createElement("img");
+    img.loading = "lazy";
+    img.src = API + "/file?p=" + encodeURIComponent(item.thumb);
+    img.onerror = function () {
+      img.style.opacity = ".15";
+    };
+    c.appendChild(img);
+    var cap = h("div", "arkv-cap");
+    cap.appendChild(h("b", null, (item.code ? item.code + " · " : "") + (item.cat || item.series || "")));
+    cap.appendChild(document.createTextNode(item.name || item.id));
+    c.appendChild(cap);
+    var fullTip = tipText(item);
+    c.addEventListener("mouseenter", function (ev) {
+      showTip(fullTip, ev);
+    });
+    c.addEventListener("mousemove", moveTip);
+    c.addEventListener("mouseleave", hideTip);
+    c.onclick = function () {
+      pick(item);
+    };
+    return c;
+  }
+
+  function pick(item) {
+    fetch(API + "/select", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ slot: S.slot, kind: S.kind, id: item.id, view: S.view }),
+    })
+      .then(function (r) {
+        if (!r.ok) throw new Error("HTTP " + r.status);
+        return r.json();
+      })
+      .then(function () {
+        var ok = clickApply(S.slot);
+        toast(SLOT_LABEL[S.slot] + "已填入：" + item.name + (ok ? "" : "（请手动点「应用已选」）"));
+        close();
+      })
+      .catch(function (err) {
+        toast("选图失败：" + err.message, 3000);
+      });
+  }
+
+  function clickApply(slot) {
+    var id = APPLY_ID[slot];
+    if (!id) return false;
+    var nodes = document.querySelectorAll("#" + id);
+    var target = null;
+    Array.prototype.forEach.call(nodes, function (n) {
+      if (n.offsetParent !== null) target = n;
+    });
+    if (!target) target = nodes[0] || null;
+    if (!target) return false;
+    var btn = target.tagName === "BUTTON" ? target : target.querySelector("button");
+    if (!btn) return false;
+    btn.click();
+    return true;
+  }
+
+  function pull() {
+    el.pullBtn.disabled = true;
+    fetch(API + "/gitpull", { method: "POST" })
+      .then(function (r) {
+        return r.json();
+      })
+      .then(function (data) {
+        toast(data.started ? "已开始同步，稍后自动刷新" : "已有同步任务在进行", 2600);
+        pollState(0);
+      })
+      .catch(function (err) {
+        toast("同步失败：" + err.message, 3000);
+        el.pullBtn.disabled = false;
+      });
+  }
+
+  function pollState(tries) {
+    fetch(API + "/state")
+      .then(function (r) {
+        return r.json();
+      })
+      .then(function (data) {
+        el.status.textContent = data.pulling ? "同步中…" : "同步完成：" + (data.pull_log || "").split("\n").pop();
+        if (data.pulling) {
+          el.pullBtn.textContent = "同步中…";
+          setTimeout(function () {
+            pollState(tries + 1);
+          }, 2000);
+        } else {
+          el.pullBtn.disabled = false;
+          el.pullBtn.textContent = "同步图库（git pull）";
+          return fetch(API + "/meta")
+            .then(function (r) {
+              return r.json();
+            })
+            .then(function (meta) {
+              S.meta = meta;
+              fillFilters();
+              reload();
+              toast("图库已更新：" + JSON.stringify(meta.counts), 3000);
+            });
+        }
+      })
+      .catch(function () {
+        el.pullBtn.disabled = false;
+      });
+  }
+
+  function open(slot) {
+    injectStyle();
+    build();
+    S.slot = slot || "pose";
+    S.view = "model";
+    el.viewSel.value = "model";
+    el.title.textContent = "图库选图 · " + (SLOT_LABEL[S.slot] || "");
+    el.mask.classList.remove("arkv-off");
+    el.pullBtn.disabled = false;
+
+    if (S.meta && S.meta.ready) {
+      setKind(S.slot === "role" ? "portrait" : S.slot === "costume" ? "costume" : "pose");
+      return;
+    }
+    el.grid.innerHTML = "";
+    el.grid.appendChild(h("div", "arkv-empty", "正在读取图库索引…"));
+    fetch(API + "/meta")
+      .then(function (r) {
+        return r.json();
+      })
+      .then(function (meta) {
+        S.meta = meta;
+        if (!meta.ready) {
+          el.grid.innerHTML = "";
+          el.grid.appendChild(
+            h("div", "arkv-empty", "图库未就绪：" + (meta.error || "镜像目录不存在") + "\n点右下角「同步图库」拉取。")
+          );
+          el.status.textContent = meta.error || "";
+          return;
+        }
+        setKind(S.slot === "role" ? "portrait" : S.slot === "costume" ? "costume" : "pose");
+      })
+      .catch(function (err) {
+        el.grid.innerHTML = "";
+        el.grid.appendChild(h("div", "arkv-empty", "读取索引失败：" + err.message));
+      });
+  }
+
+  function close() {
+    hideTip();
+    if (el.mask) el.mask.classList.add("arkv-off");
+  }
+
+  document.addEventListener("keydown", function (ev) {
+    if (ev.key === "Escape") close();
+  });
+
+  window.arkvOpenGallery = open;
+  window.arkvCloseGallery = close;
+})();

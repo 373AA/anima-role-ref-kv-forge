@@ -1,0 +1,22 @@
+__pycache__/
+*.py[cod]
+*.log
+*.safetensors
+*.ckpt
+*.pth
+
+# 本机私有路径配置（含个人目录，不公开）
+arkv/local_paths.py
+
+# 本地测试产物
+_arkv_out/
+ui_shots/
+*.png
+*.jpg
+*.webp
+
+# 系统
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/

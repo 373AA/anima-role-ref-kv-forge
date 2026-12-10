@@ -1,0 +1,108 @@
+# Anima 角色配方 · Role-Ref-KV（Forge Neo 扩展）
+
+把 ComfyUI 侧的 `anima-role-ref-kv`（Anima DiT self-attention 参考 K/V 注入）移植到 **Forge Neo**，
+并套上「人像 / 姿势 / 服装」三槽位配方 UI 与图库选图器。
+
+不需要 ControlNet，不需要拼图，参考图直接以 K/V 形式注入注意力。
+
+---
+
+## 上游来源（Upstream）
+
+本插件不是从零实现，主体能力来自以下上游，二次开发部分见「本插件做了什么」。
+
+| 上游 | 出处 | 本插件用到的部分 |
+| --- | --- | --- |
+| **anima-role-ref-kv** | SimpAI Studio（ComfyUI 自定义节点 `comfy/custom_nodes/anima-role-ref-kv`），配套 adapter `anima-role-ref-kv-v3.1.safetensors` | 核心思路与权重格式：LoRA 式 patch 六个模块（`self_attn.q/k/v/output_proj`、`mlp.layer1/2`）、参考前向抓取每 block 的 K/V、按 RoPE frame 区分主生成与参考流的空间定位 |
+| **ai-pose-gallery-zh** | https://github.com/anhao/ai-pose-gallery-zh （作者 anhao，Web Studio） | 图库数据组织（pose / costume / portrait 三库、白模与深度双视图、编号与中文元数据）与选图交互流程 |
+| **Forge Neo** | sd-webui-forge-neo | 运行宿主；本插件复用其 `backend/nn/anima.py` 的 `SelfCrossAttention` 与 `Anima.forward` |
+| **Anima** | anima_baseV10 / anima_aestheticV11 | 被 patch 的扩散模型 |
+
+**注意**：本仓库**不包含**任何上游模型权重、adapter 文件或图库图片。adapter 需自行放置，
+图库数据由运行时 `git clone` 拉取。上游版权归各自作者，详见 [NOTICE.md](NOTICE.md)。
+
+### 本插件做了什么（相对上游的差异）
+
+- 把 ComfyUI 节点移植到 Forge Neo：改写模型加载与 patch 时序，避免在推理态原地改权重
+- 三槽位 UI 与配方组装：人像 → 角色流（RoPE frame 10）、姿势 → 姿势流（frame 20，空间坐标铺满）、服装 → 只进提示词
+- 图库选图器：全屏弹窗、三库切换、白模/深度视图、分类筛选、中文搜索、卡片悬浮完整信息
+- 前端热更新：选图器 JS 走后端路由（`no-store`），改完刷新页面即生效，不必重启 Forge
+
+---
+
+## 安装
+
+1. 把本目录放到 `webui/extensions/anima-role-ref-kv-forge/`
+2. 把 `anima-role-ref-kv-v3.1.safetensors` 放到 `webui/models/Lora/`
+3. 启动 Forge Neo，日志出现以下两行即正常：
+
+```
+[Anima RoleRefKV] SelfCrossAttention 已打补丁
+[ARKV Gallery] 图库路由已注册 8/8
+```
+
+## 图库
+
+按以下顺序查找 `ai-pose-gallery-zh` 镜像：环境变量 `ARKV_GALLERY_ROOT` → 用户主目录 →
+插件相对位置 → 插件目录下的 `arkv/local_paths.py`（本机私有，不随仓库分发）。
+都没有时启动后台 `git clone --depth 1` 拉取 `anhao/ai-pose-gallery-zh`。
+
+| 环境变量 | 作用 |
+| --- | --- |
+| `ARKV_GALLERY_ROOT` | 指定图库镜像根目录 |
+| `ARKV_AUTO_PULL=0` | 关闭启动时的 `git pull` 增量更新 |
+
+---
+
+## 用法：三槽位任意组合
+
+| 人像 | 姿势 | 服装 | KV 注入 | 提示词 |
+| --- | :---: | :---: | --- | --- |
+| ✓ | | | 角色流 frame 10 | 原样 |
+| | ✓ | | 姿势流 frame 20 | 原样 |
+| | | ✓ | 无 | 原样 + 服装关键词 |
+| ✓ | ✓ | | 双路拼接（角色在前） | 原样 |
+| ✓ | | ✓ | 角色流 | 原样 + 服装关键词 |
+| | ✓ | ✓ | 姿势流 | 原样 + 服装关键词 |
+| ✓ | ✓ | ✓ | 双路拼接 | 原样 + 服装关键词 |
+
+- **每个槽只看自己有没有内容**，空就跳过，有就参与；有几个就叠几个
+- 服装、画风属于提示词层，两个图槽都空时照样生效，只是不注入 KV
+- 关掉「启用插件」= 完全不动提示词，也不注入 KV
+- 想关掉某个槽：点槽位右上角 ×，或把服装关键词删空（选中记录会同步清除，不会被后端捡回来）
+
+## 参数
+
+实测定档，**参考强度 1.0 · MP 0.5625**。
+
+- 姿势不跟随 → 先加参考强度：0.6 基本失效，1.0 起效，超过 1.2 只增加失真、不再增强跟随
+- 不要把 MP 当强度用：MP 到 1.0 时参考图占满画布，主体被挤出构图
+- 只放姿势时，姿势图建议用**深度图**或**素体白模**，写实照片会把材质和背景一起带进来
+
+## 已知限制
+
+- 仅验证 Anima 2B（28 blocks）；2.9B（40 blocks）的块索引重映射未实现
+- 姿势流会连体型一起跟随，参考图腿粗则出图腿粗
+- 参考图与生成画幅比例差异大时，姿势朝向可能被误读（如正面直立被解读成仰面贴地）
+- 俯卧双腿上抬这类极端姿势会解剖崩坏，属模型泛化上限
+- 与 ControlNet-LLLite（如 `anima-lllite-pose`）互斥，需用未 patch 的 Anima
+
+---
+
+## 目录结构
+
+```
+anima-role-ref-kv-forge/
+├── arkv/
+│   ├── gallery.py        图库索引 + FastAPI 路由 + git 同步 + client.js 路由
+│   ├── recipe.py         12 种画风预设 + 三槽位 → 提示词组装
+│   └── client/gallery.js 选图器实现（走后端路由，改完刷新即生效）
+├── scripts/
+│   └── anima_role_ref_kv.py  KV 核心 + Script + ApiScript
+└── javascript/
+    └── arkv_gallery.js   引导层 loader
+```
+
+## 建议的仓库 topics
+
+`forge-neo` `stable-diffusion` `anima` `comfyui` `pose-reference` `kv-injection`

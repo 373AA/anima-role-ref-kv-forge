@@ -1,0 +1,33 @@
+/* Anima 角色配方 · 图库选图器 —— 引导层（loader）
+ *
+ * 这里只做一件事：把真正的实现从后端路由 /arkv/gallery/client.js 拉进来执行。
+ *
+ * 为什么要这样：
+ *   Forge 给 javascript/ 下每个文件拼 `?<mtime>` 版本号，文件一改版本号就变，
+ *   但页面不重启就还引用旧 URL，于是必须重启整个 Forge 才能看到改动。
+ *   把实现搬到自己的路由（带 no-store），本文件几乎永远不用再动：
+ *   改 arkv/client/gallery.js 之后，刷新页面即可生效，不用重启。
+ *
+ * 只有改这个 loader 本身或 Python 侧路由时，才需要重启 Forge。
+ */
+(function () {
+  if (window.__arkvLoaderRan) return;
+  window.__arkvLoaderRan = true;
+
+  function inject() {
+    var s = document.createElement("script");
+    // 自带时间戳，双保险防缓存（后端也返回 no-store）
+    s.src = "/arkv/gallery/client.js?t=" + Date.now();
+    s.async = false;
+    s.onerror = function () {
+      console.warn("[ARKV] 选图器脚本加载失败：/arkv/gallery/client.js");
+    };
+    (document.head || document.documentElement).appendChild(s);
+  }
+
+  if (document.readyState === "loading") {
+    document.addEventListener("DOMContentLoaded", inject, { once: true });
+  } else {
+    inject();
+  }
+})();
