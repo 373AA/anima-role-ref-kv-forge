@@ -1,19 +1,24 @@
 # -*- coding: utf-8 -*-
-"""一次性离线工具：导出 VNCCS Pose Studio 的人偶网格数据（vertices/indices/bones/weights）。
+"""离线工具：导出 VNCCS Pose Studio 的人偶网格数据（vertices/indices/bones/weights）。
 
 产物 arkv/client/pose3d/character.json 由前端静态加载，Forge 运行时不需要任何 MakeHuman 依赖。
 
-注意：
-- 本文件**必须留在 tools/**，不能放回 scripts/。scripts/ 是 Forge 扩展的自动加载目录，
-  放进去了每次启动 Forge 都会执行它、去读下方 BASE 指向的外部目录并覆写 character.json。
-- 只有在需要重新生成 character.json 时才手动运行：python tools/export_character.py
-  运行需要本机存在一份 ComfyUI_VNCCS_Utils（BASE 指向），纯离线出货不依赖它。
+依赖全部在插件内部：数据与 VNCCS 解析代码位于 tools/_vnccs_data/，
+不读取插件目录以外的任何文件。用法：
+    python tools/export_character.py
+
+注意：本文件**必须留在 tools/**，不能放回 scripts/。scripts/ 是 Forge 扩展的自动加载目录，
+放进去会在每次启动 Forge 时被执行并覆写 character.json。
 """
 import sys, os, types, importlib, json
 import numpy as np
 
-BASE = r'D:\01simpai\01\SimpAI_Studio\comfy\custom_nodes\ComfyUI_VNCCS_Utils'
-OUT = r'D:\002\sd-webui-forge-neo-v3.6.8\sd-webui-forge-neo-v3.6.8\webui\extensions\anima-role-ref-kv-forge\arkv\client\pose3d\character.json'
+HERE = os.path.dirname(os.path.abspath(__file__))
+BASE = os.path.join(HERE, '_vnccs_data')
+OUT = os.path.normpath(os.path.join(HERE, '..', 'arkv', 'client', 'pose3d', 'character.json'))
+
+if not os.path.isdir(os.path.join(BASE, 'CharacterData', 'makehuman')):
+    raise SystemExit('[export] 缺少 tools/_vnccs_data/CharacterData/makehuman，请先补齐数据目录')
 
 # 造一个假父包，让 nodes/pose_studio.py 里的 ..CharacterData 相对导入能解析
 pkg = types.ModuleType('vnccs')

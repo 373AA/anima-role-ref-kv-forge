@@ -12,6 +12,9 @@ arkv/local_paths.py
 # 模型权重下载目录（不随包分发，见 arkv/MODELS.md）
 arkv/models/
 
+# 离线构建工具的 MakeHuman 数据（117 MB，仅重生成 character.json 时使用，运行时不需要）
+tools/_vnccs_data/CharacterData/makehuman/
+
 # 用户姿势库（导出产物）与导出缓存
 arkv/pose_library/
 arkv/cache/
