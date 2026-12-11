@@ -1,4 +1,4 @@
-/* Anima 角色配方 · 图库选图器 —— 引导层（loader）
+/* Anima 参考三槽 · 图库选图器 —— 引导层（loader）
  *
  * 这里只做一件事：把真正的实现从后端路由 /arkv/gallery/client.js 拉进来执行。
  *

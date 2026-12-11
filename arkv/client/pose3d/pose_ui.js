@@ -1,5 +1,5 @@
 /**
- * Anima Role-Ref-KV · Pose Studio
+ * Anima 参考三槽 · Pose Studio
  *
  * 把 VNCCS 的 PoseViewerCore（纯 Three.js，MIT / MiuProject）接进 Forge Neo：
  * 摆姿势 → 切「灰色黏土」白模 → capture 出 PNG → 回填姿势槽。

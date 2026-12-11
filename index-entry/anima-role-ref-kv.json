@@ -1,5 +1,5 @@
 {
-  "name": "Anima Role-Ref-KV",
+  "name": "Anima 参考三槽 (Ref Slots)",
   "url": "https://github.com/373AA/anima-role-ref-kv-forge.git",
   "description": "Three-slot reference K/V injection for Anima models on Forge Neo. The portrait slot drives the identity stream, the pose slot drives a second spatial stream, and the costume slot only touches the prompt, so each slot can run alone or in any combination. Ported from SimpAI's anima-role-ref-kv (ComfyUI node); gallery data and picker follow anhao/ai-pose-gallery-zh. First launch clones the pose gallery if it is not present; updates are manual.",
   "tags": [

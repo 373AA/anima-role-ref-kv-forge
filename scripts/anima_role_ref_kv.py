@@ -1,4 +1,4 @@
-"""Anima 角色/姿势参考（Role-Ref-KV）—— Forge Neo 移植版
+"""Anima 参考三槽（Ref Slots）—— Forge Neo 移植版
 
 对应 ComfyUI 的 anima-role-ref-kv 3.1：
   1. adapter 是一组 per-block LoRA（rank 128 / alpha 128 → scale 1.0），
@@ -857,7 +857,7 @@ _TUNING_TIP = """
 
 class Script(scripts.Script):
     def title(self):
-        return "Anima 角色配方 (Role-Ref-KV)"
+        return "Anima 参考三槽 (Ref Slots)"
 
     def show(self, is_img2img):
         return scripts.AlwaysVisible
@@ -875,7 +875,7 @@ class Script(scripts.Script):
             ".arkv-mini-btn{flex:0 0 44px !important;min-width:44px !important;padding:0 10px !important}"
             "</style>"
         )
-        with gr.Accordion("Anima 角色配方（三槽位 · 任意组合）", open=True):
+        with gr.Accordion("Anima 参考三槽（人像 / 姿势 / 服装 · 任意组合）", open=True):
             enabled = gr.Checkbox(
                 False,
                 label="启用插件（三个槽位可任意单独或组合使用；关闭时完全不改提示词）",

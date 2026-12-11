@@ -49,7 +49,7 @@ async function pushToPoseSlots(dataUrl) {
   // 配方面板折叠时 gradio 不渲染槽位内部节点，先展开再取一次
   if (!inputs.length) {
     const wrap = [...document.querySelectorAll('.label-wrap, button.label-wrap')].find(
-      (el) => el.textContent.includes('Anima 角色配方')
+      (el) => el.textContent.includes('Anima 参考三槽')
     );
     if (wrap && !wrap.closest('.accordion')?.classList.contains('open')) {
       wrap.click();

@@ -1,9 +1,13 @@
-# Anima 角色配方 · Role-Ref-KV（Forge Neo 扩展）
+# Anima 参考三槽 · Ref Slots（Forge Neo 扩展）
 
 把 ComfyUI 侧的 `anima-role-ref-kv`（Anima DiT self-attention 参考 K/V 注入）移植到 **Forge Neo**，
 并套上「人像 / 姿势 / 服装」三槽位配方 UI 与图库选图器。
 
 不需要 ControlNet，不需要拼图，参考图直接以 K/V 形式注入注意力。
+
+> 人像定长相、姿势定构图、服装定造型 —— 三个槽位各自独立，也能任意组合。
+
+> 目录名 `anima-role-ref-kv-forge`、包名 `arkv` 是历史内部代号（arkv = anima ref k/v），展示名统一用「Anima 参考三槽 / Ref Slots」。
 
 ---
 
