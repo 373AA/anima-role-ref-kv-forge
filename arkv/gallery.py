@@ -521,6 +521,11 @@ def register_routes():
         ".png": "image/png",
         ".jpg": "image/jpeg",
         ".jpeg": "image/jpeg",
+        ".wasm": "application/wasm",
+        ".gz": "application/gzip",
+        ".bin": "application/octet-stream",
+        ".glb": "model/gltf-binary",
+        ".gltf": "model/gltf+json",
     }
 
     async def api_pose_file(file_path: str):
@@ -541,7 +546,12 @@ def register_routes():
             raise HTTPException(status_code=403, detail="不支持的扩展名")
         if not os.path.isfile(target):
             raise HTTPException(status_code=404, detail="文件不存在")
-        if mime.startswith("image/"):
+        if mime.startswith("image/") or mime in (
+            "application/gzip",
+            "application/octet-stream",
+            "application/wasm",
+            "model/gltf-binary",
+        ):
             with open(target, "rb") as fh:
                 body = fh.read()
         else:
