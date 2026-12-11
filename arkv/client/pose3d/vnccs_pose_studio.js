@@ -5297,6 +5297,63 @@ class PoseStudioWidget {
              "poleTargetPositions" in o || "hipBonePosition" in o || "proportions" in o);
     }
 
+    /** 三个分量都能转成有限数字的数组（上游 isValidPoseVector） */
+    isValidPoseVector(value) {
+        return Array.isArray(value) && value.length >= 3 &&
+            value.slice(0, 3).every((component) => (
+                (typeof component === "number" || (typeof component === "string" && component.trim() !== "")) &&
+                Number.isFinite(Number(component))
+            ));
+    }
+
+    /** 导入/粘贴/读库前的姿势校验：结构不对直接抛错，别把脏数据灌进 viewers */
+    validateImportedPose(pose) {
+        if (!pose || typeof pose !== "object" || Array.isArray(pose)) {
+            throw new TypeError("姿势数据不是一个对象");
+        }
+        if (pose.modelRotation != null && !this.isValidPoseVector(pose.modelRotation)) {
+            throw new TypeError("姿势的模型旋转字段非法");
+        }
+        // 只带两三根骨骼的半截姿势会让 viewer 把整具骨架归零、人偶消失，
+        // 所以要求骨骼覆盖度接近当前 rig（库里的老姿势是 bones-only，不能强制 bonePositions）
+        const boneCount = pose.bones ? Object.keys(pose.bones).length : 0;
+        const rigCount = this.viewer?.boneList?.length || 0;
+        const minBones = rigCount ? Math.ceil(rigCount * 0.8) : 10;
+        if (boneCount < minBones) {
+            throw new TypeError(`只给了 ${boneCount} 根骨骼（至少要 ${minBones} 根），像是半截姿势文件`);
+        }
+        for (const key of ["bones", "bonePositions", "ikEffectorPositions", "poleTargetPositions", "hipBonePosition"]) {
+            const coordinates = pose[key];
+            if (coordinates == null) continue;
+            if (typeof coordinates !== "object" || Array.isArray(coordinates) ||
+                !Object.values(coordinates).every((value) => this.isValidPoseVector(value))) {
+                throw new TypeError(`姿势的 ${key} 字段里有非法坐标`);
+            }
+        }
+        return pose;
+    }
+
+    /** 体型参数归一化：字符串数字转 number，NaN/空串整键丢弃 */
+    normalizeImportedMesh(mesh) {
+        if (!mesh || typeof mesh !== "object" || Array.isArray(mesh)) {
+            throw new TypeError("体型数据不是一个对象");
+        }
+        const normalized = { ...mesh };
+        for (const key of Object.keys(normalized)) {
+            const value = normalized[key];
+            if (typeof value === "number") {
+                if (!Number.isFinite(value)) delete normalized[key];
+                continue;
+            }
+            if (typeof value === "string" && value.trim() !== "" && Number.isFinite(Number(value))) {
+                normalized[key] = Number(value);
+                continue;
+            }
+            if (value === null || value === undefined || value === "") delete normalized[key];
+        }
+        return normalized;
+    }
+
     _execCopy(text) {
         try {
             const ta = document.createElement("textarea");
@@ -5368,6 +5425,12 @@ class PoseStudioWidget {
         }
         if (!pose) {
             this._toast("剪贴板里没有姿势数据，先点一次「复制」");
+            return;
+        }
+        try {
+            this.validateImportedPose(pose);
+        } catch (err) {
+            this._toast(`剪贴板里的姿势有问题：${err.message}`);
             return;
         }
         this._clipboard = JSON.parse(JSON.stringify(pose));
@@ -6268,6 +6331,15 @@ class PoseStudioWidget {
                     // Import Set
                     const newPoses = data.poses || (Array.isArray(data) ? data : null);
                     if (newPoses && Array.isArray(newPoses)) {
+                        // 逐个校验：坏的那一份报出序号，不整体灌进去
+                        newPoses.forEach((pose, index) => {
+                            try {
+                                this.validateImportedPose(pose);
+                            } catch (err) {
+                                err.message = `第 ${index + 1} 份姿势有问题：${err.message}`;
+                                throw err;
+                            }
+                        });
                         this.clearSAMCameraMode();
                         this.resetCameraParams();
                         this.poses = newPoses;
@@ -6287,6 +6359,7 @@ class PoseStudioWidget {
                     this.resetCameraParams();
                     const poseData = data.bones ? data : data;
 
+                    this.validateImportedPose(poseData);
                     this.poses[this.activeTab] = poseData;
                     if (this.viewer && this.viewer.isInitialized()) {
                         this.viewer.setPose(poseData);
@@ -6298,7 +6371,7 @@ class PoseStudioWidget {
 
             } catch (err) {
                 console.error("Error importing pose:", err);
-                this.showMessage("Failed to load pose file. Invalid JSON.", true);
+                this.showMessage(`导入失败：${err?.message || err}`, true);
             }
 
             // Reset input so same file can be selected again
@@ -7430,6 +7503,7 @@ class PoseStudioWidget {
             const data = await res.json();
 
             if (data.pose && this.viewer) {
+                this.validateImportedPose(data.pose);
                 this.viewer.setPose(data.pose, false);
                 this.restorePoseCameraParams(data.pose);
                 this.poses[this.activeTab] = this.viewer.getPose();
@@ -7440,6 +7514,7 @@ class PoseStudioWidget {
             }
         } catch (err) {
             console.error("Failed to load pose:", err);
+            this.showMessage(`读取姿势失败：${err?.message || err}`, true);
         }
     }
 
