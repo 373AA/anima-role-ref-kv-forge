@@ -5264,6 +5264,69 @@ class PoseStudioWidget {
         }
     }
 
+    _toast(msg) {
+        let el = document.getElementById("arkv-ps-toast");
+        if (!el) {
+            el = document.createElement("div");
+            el.id = "arkv-ps-toast";
+            el.style.cssText = "position:fixed;left:50%;bottom:88px;transform:translateX(-50%);" +
+                "padding:8px 16px;border-radius:8px;background:rgba(24,24,32,.92);color:#f2f2f5;" +
+                "font-size:13px;z-index:99999;pointer-events:none;opacity:0;transition:opacity .18s;";
+            document.body.appendChild(el);
+        }
+        el.textContent = msg;
+        el.style.opacity = "1";
+        clearTimeout(this._toastTimer);
+        this._toastTimer = setTimeout(() => { el.style.opacity = "0"; }, 1400);
+    }
+
+    _isPoseObject(o) {
+        return !!o && typeof o === "object" && !Array.isArray(o) &&
+            ("bones" in o || "bonePositions" in o || "ikEffectorPositions" in o ||
+             "poleTargetPositions" in o || "hipBonePosition" in o || "proportions" in o);
+    }
+
+    _execCopy(text) {
+        try {
+            const ta = document.createElement("textarea");
+            ta.value = text;
+            ta.style.cssText = "position:fixed;left:-9999px;top:0;";
+            document.body.appendChild(ta);
+            ta.select();
+            document.execCommand("copy");
+            document.body.removeChild(ta);
+        } catch (e) { /* 剪贴板不可用就走内存 */ }
+    }
+
+    _writeClipboardText(text) {
+        try {
+            if (navigator.clipboard && navigator.clipboard.writeText) {
+                navigator.clipboard.writeText(text).catch(() => this._execCopy(text));
+                return;
+            }
+        } catch (e) { /* 落到下面的兜底 */ }
+        this._execCopy(text);
+    }
+
+    // 只有浏览器已经授予剪贴板读权限时才去读，避免每次点击都弹权限框
+    async _readClipboardText() {
+        try {
+            if (navigator.permissions && navigator.permissions.query) {
+                try {
+                    const perm = await navigator.permissions.query({ name: "clipboard-read" });
+                    if (perm && perm.state !== "granted") return "";
+                } catch (e) { /* 不支持该权限名就继续尝试 */ }
+            }
+            if (navigator.clipboard && navigator.clipboard.readText) {
+                return await Promise.race([
+                    navigator.clipboard.readText(),
+                    new Promise((resolve) => setTimeout(() => resolve(""), 600)),
+                ]);
+            }
+        } catch (e) { /* 没授权就当读不到 */ }
+        return "";
+    }
+
     copyPose() {
         if (this.viewer && this.viewer.isInitialized()) {
             const pose = this.viewer.getPose();
@@ -5275,16 +5338,35 @@ class PoseStudioWidget {
             pose.prompt = this.getPosePrompt(this.activeTab);
             this.poses[this.activeTab] = pose;
         }
-        this._clipboard = JSON.parse(JSON.stringify(this.poses[this.activeTab]));
+        this._clipboard = JSON.parse(JSON.stringify(this.poses[this.activeTab] || {}));
+        this._writeClipboardText(JSON.stringify(this._clipboard));
+        this._toast("已复制当前姿势");
     }
 
-    pastePose() {
-        if (!this._clipboard) return;
+    async pastePose() {
+        // 内存剪贴板优先（原插件行为、零延迟）；没有时才去读系统剪贴板，用于跨标签页/刷新后粘贴
+        let pose = this._clipboard ? JSON.parse(JSON.stringify(this._clipboard)) : null;
+        if (!pose) {
+            const text = await this._readClipboardText();
+            if (text) {
+                try {
+                    const o = JSON.parse(text);
+                    if (this._isPoseObject(o)) pose = o;
+                } catch (e) { /* 不是姿势 JSON，忽略 */ }
+            }
+        }
+        if (!pose) {
+            this._toast("剪贴板里没有姿势数据，先点一次「复制」");
+            return;
+        }
+        this._clipboard = JSON.parse(JSON.stringify(pose));
         this.clearSAMCameraMode();
-        this.poses[this.activeTab] = JSON.parse(JSON.stringify(this._clipboard));
+        this.poses[this.activeTab] = JSON.parse(JSON.stringify(pose));
         this.setPosePrompt(this.activeTab, this.poses[this.activeTab].prompt || "");
         if (this.viewer && this.viewer.isInitialized()) {
+            if (this.viewer.recordState) this.viewer.recordState();
             this.viewer.setPose(this.poses[this.activeTab]);
+            if (this.updateRotationSliders) this.updateRotationSliders();
         }
         if (this._clipboard.cameraParams) {
             this.exportParams.cam_offset_x = this._clipboard.cameraParams.offset_x || 0;
@@ -5294,11 +5376,13 @@ class PoseStudioWidget {
             this.exportParams.cam_pitch_deg = this._clipboard.cameraParams.pitch_deg || 0;
             this.syncCameraWidgets();
             this.updateCaptureCameraPreview();
+            if (this.viewer && this.viewer.isInitialized()) this.applyCameraToViewer(true);
         } else {
             this.resetCameraParams();
             this.updateCaptureCameraPreview();
         }
         this.syncToNode();
+        this._toast("已粘贴姿势");
     }
 
     showExportModal() {
