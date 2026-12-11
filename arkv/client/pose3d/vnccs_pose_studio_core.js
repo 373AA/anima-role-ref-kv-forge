@@ -4,18 +4,53 @@
  * Extracted reusable 3D viewer logic.
  */
 
+
+import { normalizeCaptureLens } from "./animation.mjs?v=20261211.1";
+import { normalizeSAMProjectionFrame } from "./characters.mjs?v=20261107.1";
+import { retargetSAMBody } from "./sam_retarget.mjs?v=20261207.2";
 import { preparePoseLineart, LINEART_VERTEX, LINEART_FRAGMENT } from './simpai_pose_lineart.js?v=20261029-1';
 export { libraryPoseCameraParams } from './simpai_pose_library_camera.js?v=20261029-1';
 
 // Determine the extension's base URL dynamically to support varied directory names
 const EXTENSION_URL = new URL(".", import.meta.url).toString();
+export const POSE_STUDIO_CAPTURE_FOV = 30;
+export const POSE_STUDIO_EDITOR_FOV = 45;
+
+export function computeEquivalentPerspectiveZoom(sourceFov, targetFov = POSE_STUDIO_CAPTURE_FOV) {
+    const source = Number(sourceFov);
+    const target = Number(targetFov);
+    if (
+        !Number.isFinite(source)
+        || !Number.isFinite(target)
+        || source <= 0
+        || source >= 179
+        || target <= 0
+        || target >= 179
+    ) return null;
+    return Math.tan((target * Math.PI / 180) * 0.5)
+        / Math.tan((source * Math.PI / 180) * 0.5);
+}
+
+export function buildEquivalentPerspectiveProjectionFrame(
+    sourceFrame,
+    targetFov = POSE_STUDIO_CAPTURE_FOV,
+) {
+    if (!sourceFrame?.cameraPosition) return null;
+    const projectionZoom = computeEquivalentPerspectiveZoom(sourceFrame.fov, targetFov);
+    if (!projectionZoom) return null;
+    return {
+        fov: Number(targetFov),
+        cameraPosition: { ...sourceFrame.cameraPosition },
+        projection_zoom: projectionZoom,
+    };
+}
 
 // === Three.js Module Loader (from Debug3) ===
 const THREE_VERSION = "0.160.0";
 const THREE_SOURCES = {
-    core: `${EXTENSION_URL}three.module.js`,
-    orbit: `${EXTENSION_URL}OrbitControls.js`,
-    transform: `${EXTENSION_URL}TransformControls.js`
+    core: new URL("./three.module.js", import.meta.url).href,
+    orbit: new URL("./OrbitControls.js", import.meta.url).href,
+    transform: new URL("./TransformControls.js", import.meta.url).href
 };
 
 const ThreeModuleLoader = {
@@ -36,6 +71,137 @@ const ThreeModuleLoader = {
     }
 };
 
+export function computeSAMProjectionFrameFit({
+    modelBounds,
+    desiredBounds,
+    fov,
+    aspect,
+    modelShoulderY = null,
+    desiredShoulderY = null,
+    desiredBottomY = null,
+    safety = 1,
+    minZoom = 0.1,
+    maxZoom = 16,
+} = {}) {
+    const values = [
+        modelBounds?.width,
+        modelBounds?.height,
+        modelBounds?.centerX,
+        modelBounds?.centerY,
+        modelBounds?.depth,
+        desiredBounds?.width,
+        desiredBounds?.height,
+        desiredBounds?.centerX,
+        desiredBounds?.centerY,
+        fov,
+        aspect,
+    ].map(Number);
+    if (!values.every(Number.isFinite)) return null;
+
+    const [
+        modelWidth,
+        modelHeight,
+        modelCenterX,
+        modelCenterY,
+        modelDepth,
+        desiredWidth,
+        desiredHeight,
+        desiredCenterX,
+        desiredCenterY,
+        fovDegrees,
+        cameraAspect,
+    ] = values;
+    if (
+        modelWidth <= 1e-5
+        || modelHeight <= 1e-5
+        || modelDepth <= 1e-5
+        || desiredWidth <= 1e-5
+        || desiredHeight <= 1e-5
+        || fovDegrees <= 0
+        || cameraAspect <= 0
+    ) return null;
+
+    const modelBottomY = modelCenterY - modelHeight * 0.5;
+    const useShoulderAnchor = [
+        modelShoulderY,
+        desiredShoulderY,
+        desiredBottomY,
+    ].every(value => value !== null && value !== undefined && Number.isFinite(Number(value)));
+    const modelVerticalSpan = useShoulderAnchor
+        ? Number(modelShoulderY) - modelBottomY
+        : modelHeight;
+    const desiredVerticalSpan = useShoulderAnchor
+        ? Number(desiredShoulderY) - Number(desiredBottomY)
+        : desiredHeight;
+    if (modelVerticalSpan <= 1e-5 || desiredVerticalSpan <= 1e-5) return null;
+
+    const safeScale = Math.max(0.5, Math.min(1.5, Number(safety) || 1));
+    const zoom = Math.max(
+        Number(minZoom) || 0.1,
+        Math.min(
+            Number(maxZoom) || 16,
+            // Shoulder-to-sole height is stable across different head shapes.
+            (desiredVerticalSpan / modelVerticalSpan) * safeScale,
+        ),
+    );
+    const visibleHeight = 2 * modelDepth * Math.tan((fovDegrees * Math.PI / 180) * 0.5) / zoom;
+    const visibleWidth = visibleHeight * cameraAspect;
+    const scaledCenterX = modelCenterX * zoom;
+    const scaledAnchorY = (
+        useShoulderAnchor ? Number(modelShoulderY) : modelCenterY
+    ) * zoom;
+    const targetAnchorY = useShoulderAnchor
+        ? Number(desiredShoulderY)
+        : desiredCenterY;
+
+    return {
+        zoom,
+        offset_x: -(scaledCenterX - desiredCenterX) * visibleWidth * 0.5,
+        offset_y: -(scaledAnchorY - targetAnchorY) * visibleHeight * 0.5,
+    };
+}
+
+export function clipSAMProjectionFrameToViewport(modelBounds, shoulderY = null) {
+    const width = Number(modelBounds?.width);
+    const height = Number(modelBounds?.height);
+    const centerX = Number(modelBounds?.centerX);
+    const centerY = Number(modelBounds?.centerY);
+    const depth = Number(modelBounds?.depth);
+    if (![width, height, centerX, centerY].every(Number.isFinite) || width <= 0 || height <= 0) {
+        return null;
+    }
+    const rawMinX = centerX - width * 0.5;
+    const rawMaxX = centerX + width * 0.5;
+    const rawMinY = centerY - height * 0.5;
+    const rawMaxY = centerY + height * 0.5;
+    const minX = Math.max(-1, rawMinX);
+    const maxX = Math.min(1, rawMaxX);
+    const minY = Math.max(-1, rawMinY);
+    const maxY = Math.min(1, rawMaxY);
+    if (maxX - minX <= 1e-5 || maxY - minY <= 1e-5) return null;
+
+    const shoulder = Number(shoulderY);
+    return {
+        bounds: {
+            width: maxX - minX,
+            height: maxY - minY,
+            centerX: (minX + maxX) * 0.5,
+            centerY: (minY + maxY) * 0.5,
+            depth: Number.isFinite(depth) ? depth : 1,
+        },
+        shoulder_y: Number.isFinite(shoulder) && shoulder >= -1 && shoulder <= 1
+            ? shoulder
+            : null,
+        bottom_y: minY,
+        clipped: rawMinX < -1 || rawMaxX > 1 || rawMinY < -1 || rawMaxY > 1,
+    };
+}
+
+export function clampTwoBoneReachDistance(targetDistance, totalLength) {
+    const target = Math.max(0, Number(targetDistance) || 0);
+    const total = Math.max(0, Number(totalLength) || 0);
+    return Math.min(target, total);
+}
 
 // === IK Chain Definitions ===
 const IK_CHAINS = {
@@ -369,7 +535,7 @@ const SAM3D_TO_MH_BONE_MAP = {
 };
 
 // === Analytic 2-Bone IK Solver ===
-class AnalyticIKSolver {
+export class AnalyticIKSolver {
     constructor(THREE) {
         this.THREE = THREE;
     }
@@ -393,7 +559,7 @@ class AnalyticIKSolver {
 
         // Clamp to reachable range
         const totalLen = upperLen + lowerLen;
-        const reachDist = Math.min(targetDist, totalLen * 0.999);
+        const reachDist = clampTwoBoneReachDistance(targetDist, totalLen);
 
         // Law of cosines to find the bend angle at the middle joint
         // cos(A) = (a² + b² - c²) / (2ab)
@@ -501,7 +667,7 @@ class AnalyticIKSolver {
 
         // Calculate rotation
         const dot = currentDir.dot(targetDir);
-        if (dot > 1 - 1e-12) return;
+        if (dot > 1 - 1e-12) return; // Already aligned to sub-pixel precision
 
         const axis = new THREE.Vector3().crossVectors(currentDir, targetDir);
         let angle = Math.acos(Math.max(-1, Math.min(1, dot)));
@@ -904,6 +1070,7 @@ export class PoseViewerCore {
             onInteractionEnd: null,
             onHandHover: null,
             onHandActivate: null,
+            onBoneSelectionChange: null,
 
             syncMode: 'end',
             skinMode: 'flat_color',
@@ -911,7 +1078,6 @@ export class PoseViewerCore {
             showSkeletonHelper: true,
             showCaptureFrame: true,
             showReferenceImage: true,
-            matchViewportToCaptureCamera: false,
 
             enableLighting: true,
             enableMultiPass: true,
@@ -931,16 +1097,28 @@ export class PoseViewerCore {
         this.renderer = null;
         this.orbit = null;
         this.transform = null;
+        this.directionalSkydome = null;
+        this.directionalSkydomeVisible = true;
+        this.directionalSkydomeOrientation = { yawDegrees: 0, pitchDegrees: 0 };
 
         this.skinnedMesh = null;
-        this.renderStyle = 'original';
-        this.renderStyleUniform = { value: 0 };
         this.skeleton = null;
         this.boneList = [];
         this.bones = {};
+        // The selected character owns the editable rig above. Other scene
+        // characters are lightweight independent rig clones with no markers,
+        // IK helpers, or TransformControls, so they remain visible but inert.
+        this.passiveCharacters = new Map();
+        this.activeCharacterAppearance = {
+            color: "#ffffff",
+            transform: { x: 0, y: 0, z: 0, zoom: 1 },
+        };
         this.modelLandmarks = {};
         this.modelLandmarkIndices = {};
         this.selectedBone = null;
+        this.hoveredBoneName = null;
+        this.externalHoveredBoneName = null;
+        this._emittingBoneSelectionChange = false;
 
         this.jointMarkers = [];
 
@@ -954,6 +1132,7 @@ export class PoseViewerCore {
         this._samProjectionCameraFrame = null;
 
         this.initialized = false;
+        this.initializationError = null;
 
         // Undo/Redo History
         this.history = [];
@@ -962,9 +1141,12 @@ export class PoseViewerCore {
         this.headScale = 1.0;
         this.armScale = 1.0;
         this.handScale = 1.0;
+        this.footScale = 1.0;
         this.boneLengthParams = {
-            shoulder_l: 0.5, shoulder_r: 0.5,
-            hip_l: 0.5, hip_r: 0.5,
+            shoulder_l: 0.5,
+            shoulder_r: 0.5,
+            hip_l: 0.5,
+            hip_r: 0.5,
             upper_arm_l: 0.5,
             upper_arm_r: 0.5,
             forearm_l: 0.5,
@@ -975,12 +1157,29 @@ export class PoseViewerCore {
             shin_r: 0.5,
             spine: 0.5,
         };
+        this.shapedBoneRestPositions = {};
 
         // Managed lights array
         this.lights = [];
         this.pendingData = null;
         this.pendingLights = null;
         this.pendingBackgroundUrl = null;
+        this._lightParamsSignature = null;
+        this.cachedSkinTexture = null;
+        this.cachedSkinType = null;
+        this.renderStyle = 'original';
+        this.renderStyleUniform = { value: 0 };
+        this._cachedSkinTextureReady = false;
+        this._skinTextureLoadToken = 0;
+        this._skinTextureReady = true;
+        this._skinTexturePromise = Promise.resolve(true);
+        this._captureBatch = null;
+        this._needsRender = true;
+        this._renderFrame = null;
+        this._viewportSizeObserved = false;
+        this._viewportBufferLocked = false;
+        this._hoverPointerFrame = null;
+        this._pendingHoverPointer = null;
 
         // IK State
         this.ikController = null;
@@ -993,8 +1192,11 @@ export class PoseViewerCore {
         this.isDispatching = false;
         this.queuedSyncFrame = null;
         this.cameraParams = null; // Store widget camera params explicitly
+        // Vertical FOV and orbit distance of the capture camera (shared by the scene).
+        this.captureLens = normalizeCaptureLens();
         this.isInteractionActive = null;
         this._hoveredHandSide = null;
+        this.useHandControlPopover = this.options.useHandControlPopover !== false;
     }
 
     _getHandSideFromBoneName(name) {
@@ -1014,20 +1216,28 @@ export class PoseViewerCore {
     _shouldMarkerBeVisible(marker) {
         const bone = this.boneList?.[marker?.userData?.boneIndex];
         if (!bone) return false;
+        if (!this.useHandControlPopover) return true;
         return !this._isFingerHandBoneName(bone.name);
     }
 
     _getRaycastableJointMarkers() {
-        return (this.jointMarkers || []).filter((marker) => marker?.visible);
+        if (!this._raycastableJointMarkers) this._raycastableJointMarkers = [];
+        this._raycastableJointMarkers.length = 0;
+        for (const marker of this.jointMarkers || []) {
+            if (marker?.visible) this._raycastableJointMarkers.push(marker);
+        }
+        return this._raycastableJointMarkers;
     }
 
     _resolveHandBone(bone) {
+        if (!this.useHandControlPopover) return bone;
         const side = this._getHandSideFromBoneName(bone?.name);
         if (!side) return bone;
         return this.bones?.[`hand_${side}`] || bone;
     }
 
     _isHandSurfaceActivation(side, point) {
+        if (!this.useHandControlPopover) return false;
         if (!side || !point || !this.THREE) return false;
 
         const wrist = this.bones?.[`hand_${side}`];
@@ -1064,6 +1274,7 @@ export class PoseViewerCore {
     }
 
     _updateHoveredHand(side) {
+        if (!this.useHandControlPopover) side = null;
         if (this._hoveredHandSide === side) return;
         this._hoveredHandSide = side;
 
@@ -1076,6 +1287,20 @@ export class PoseViewerCore {
         if (this.options.onHandHover) {
             this.options.onHandHover({ side });
         }
+    }
+
+    setUseHandControlPopover(enabled) {
+        this.useHandControlPopover = enabled !== false;
+        if (!this.useHandControlPopover) {
+            this._updateHoveredHand(null);
+        }
+        if (this.jointMarkers) {
+            this.jointMarkers.forEach(marker => {
+                marker.visible = this._mannequinVisible !== false && this._shouldMarkerBeVisible(marker);
+            });
+        }
+        this.updateMarkers();
+        this.requestRender();
     }
 
     dispatchPoseChange() {
@@ -1102,9 +1327,42 @@ export class PoseViewerCore {
         return this.initialized && this.skinnedMesh !== null;
     }
 
-    dispose() {
-        this.initialized = false;
+    isCaptureReady() {
+        return this.isInitialized() && this._skinTextureReady !== false
+            && this._referenceTextureReady !== false && !this._referenceTextureError;
+    }
 
+    async waitForCaptureReady() {
+        if (this.initializationError) throw this.initializationError;
+        while (!this._disposed) {
+            const skin = this._skinTexturePromise;
+            const reference = this._referenceTexturePromise;
+            await Promise.all([skin, reference]);
+            if (this._disposed) break;
+            if (skin !== this._skinTexturePromise || reference !== this._referenceTexturePromise) continue;
+            if (this._referenceTextureError) throw new Error(this._referenceTextureError);
+            return true;
+        }
+        throw new Error("Pose Studio was disposed.");
+    }
+
+    dispose() {
+        this._disposed = true;
+        this.initialized = false;
+        this.removeReferenceImage();
+        this._skinTextureLoadToken += 1;
+        this._resolveSkinTexture?.(false);
+        this._skinTextureReady = false;
+
+        if (this._renderFrame) {
+            cancelAnimationFrame(this._renderFrame);
+            this._renderFrame = null;
+        }
+        if (this._hoverPointerFrame) {
+            cancelAnimationFrame(this._hoverPointerFrame);
+            this._hoverPointerFrame = null;
+        }
+        this._pendingHoverPointer = null;
         if (this.queuedSyncFrame) {
             cancelAnimationFrame(this.queuedSyncFrame);
             this.queuedSyncFrame = null;
@@ -1121,6 +1379,13 @@ export class PoseViewerCore {
             this.orbit.dispose();
             this.orbit = null;
         }
+
+        this.clearPassiveCharacters();
+        this.skeleton?.dispose?.();
+        this.skeletonHelper?.geometry?.dispose?.();
+        this.skeletonHelper?.material?.dispose?.();
+        this.cachedSkinTexture?.dispose?.();
+        this.cachedSkinTexture = null;
 
         // Clean up lights
         if (this.lights) {
@@ -1142,7 +1407,7 @@ export class PoseViewerCore {
         if (this.scene) {
             // Traverse and dispose materials/geometries
             this.scene.traverse((object) => {
-                if (!object.isMesh) return;
+                if ((!object.isMesh && !object.isLine) || object === this.skeletonHelper) return;
 
                 if (object.geometry) {
                     object.geometry.dispose();
@@ -1164,13 +1429,24 @@ export class PoseViewerCore {
         this.skeleton = null;
         this.bones = {};
         this.boneList = [];
+        this.passiveCharacters = new Map();
+        this.shapedBoneRestPositions = {};
+        this.sceneCameraTarget = null;
         this.ikController = null;
+        this.directionalSkydome = null;
+        this._captureBatch = null;
+        this._viewportBufferLocked = false;
+        this._raycaster = null;
+        this._pointerNdc = null;
+        this._pointerWorldPosition = null;
+        this._dragIntersectPoint = null;
         this.options = null;
     }
 
     async init() {
         try {
             const modules = await ThreeModuleLoader.load();
+            if (this._disposed) return false;
             this.THREE = modules.THREE;
             this.OrbitControls = modules.OrbitControls;
             this.TransformControls = modules.TransformControls;
@@ -1178,9 +1454,6 @@ export class PoseViewerCore {
             this.setupScene();
 
             this.initialized = true;
-
-
-            this.animate();
 
             // Apply buffered data after initialized=true
             if (this.pendingData) {
@@ -1200,6 +1473,8 @@ export class PoseViewerCore {
 
             this.requestRender(); // Initial render
         } catch (e) {
+            this.initialized = false;
+            this.initializationError = new Error(`Pose Studio viewer initialization failed: ${e?.message || e}`);
             console.error('Pose Studio: Init failed', e);
         }
     }
@@ -1208,28 +1483,38 @@ export class PoseViewerCore {
         const THREE = this.THREE;
 
         this.scene = new THREE.Scene();
-        this.scene.background = this.options.transparentBackground ? null : new THREE.Color(0x1a1a2e);
+        this.scene.background = new THREE.Color(0x1a1a2e);
+        this._createDirectionalSkydome();
 
-        this.camera = new THREE.PerspectiveCamera(45, this.width / this.height, 0.1, 1000);
+        this.camera = new THREE.PerspectiveCamera(POSE_STUDIO_EDITOR_FOV, this.width / this.height, 0.1, 1000);
         this.camera.position.set(0, 10, 30);
         this.scene.add(this.camera);
 
         this.renderer = new THREE.WebGLRenderer({
             canvas: this.canvas,
             antialias: true,
-            alpha: !!this.options.transparentBackground,
+            alpha: this.options.transparentBackground === true,
             preserveDrawingBuffer: true
         });
-        this.renderer.setSize(this.width, this.height, false); // false = don't write canvas CSS style
-        this.renderer.setPixelRatio(window.devicePixelRatio);
         if (this.options.transparentBackground) {
+            this.scene.background = null;
             this.renderer.setClearColor(0x000000, 0);
         }
+        this.renderer.setSize(this.width, this.height, false); // false = don't write canvas CSS style
+        // resize() may have received the real DOM viewport while Three.js modules
+        // were still loading. In that case this is already the stable editor buffer.
+        this._viewportBufferLocked = this._viewportSizeObserved;
+        // More than 2x DPR is very costly for a preserveDrawingBuffer WebGL canvas
+        // and brings little visible benefit inside a graph node.
+        this.renderer.setPixelRatio(Math.min(window.devicePixelRatio || 1, 2));
+        this._raycaster = new THREE.Raycaster();
+        this._pointerNdc = new THREE.Vector2();
+        this._pointerWorldPosition = new THREE.Vector3();
+        this._dragIntersectPoint = new THREE.Vector3();
 
         // Orbit Controls
         this.orbit = new this.OrbitControls(this.camera, this.canvas);
         this.orbit.target.set(0, 10, 0);
-        this.orbit.enabled = this.options.orbitEnabled !== false;
         this.orbit.enableDamping = false;
         this.orbit.rotateSpeed = 0.95;
         this.orbit.enableZoom = false;
@@ -1243,7 +1528,6 @@ export class PoseViewerCore {
         this.canvas.addEventListener('wheel', (e) => {
             e.preventDefault();
             e.stopPropagation(); // capture before ComfyUI graph zoom/pan
-            if (this.options.orbitEnabled === false || this.options.matchViewportToCaptureCamera) return;
             const delta = e.deltaY;
             const absDelta = Math.abs(delta);
             const scale = 1.0 + Math.sign(delta) * Math.min(0.004 * absDelta, 0.075);
@@ -1318,8 +1602,16 @@ export class PoseViewerCore {
         this.lights = [defaultLight];
 
         // Capture Camera (Independent of Orbit camera)
-        this.captureCamera = new THREE.PerspectiveCamera(30, this.width / this.height, 0.1, 100);
+        this.captureCamera = new THREE.PerspectiveCamera(
+            POSE_STUDIO_CAPTURE_FOV,
+            this.width / this.height,
+            0.1,
+            500,
+        );
         this.scene.add(this.captureCamera);
+        // The common scene camera must not jump when a differently shaped
+        // active character replaces the editor rig.
+        this.sceneCameraTarget = null;
 
         // Visual Helper - Orange Frame
         const frameGeo = new THREE.BufferGeometry().setFromPoints([
@@ -1333,11 +1625,134 @@ export class PoseViewerCore {
 
         // Events
         this.canvas.addEventListener("pointerdown", (e) => this.handlePointerDown(e));
-        this.canvas.addEventListener("pointermove", (e) => this.handlePointerMove(e));
+        this.canvas.addEventListener("pointermove", (e) => this.schedulePointerMove(e));
         this.canvas.addEventListener("pointerup", (e) => this.handlePointerUp(e));
+        this.canvas.addEventListener("pointercancel", (e) => this.handlePointerUp(e, { cancelled: true }));
+        this.canvas.addEventListener("lostpointercapture", (e) => this.handlePointerUp(e, { cancelled: true }));
 
         this.hoveredBoneName = null;
-        this.directDrag = { active: false, chainKey: null, effector: null, plane: null, offset: null, hasDragged: false, clickedBone: null, startClientX: 0, startClientY: 0 };
+        this.directDrag = { active: false, chainKey: null, effector: null, effectorBone: null, plane: null, offset: null, hasDragged: false, clickedBone: null, startClientX: 0, startClientY: 0 };
+    }
+
+    _createDirectionalSkydome() {
+        if (!this.THREE || !this.scene || this.directionalSkydome) return;
+
+        const THREE = this.THREE;
+        const geometry = new THREE.SphereGeometry(30, 96, 48);
+        const material = new THREE.ShaderMaterial({
+            vertexShader: `
+                varying vec3 vLocalDirection;
+
+                void main() {
+                    vLocalDirection = normalize(position);
+                    gl_Position = projectionMatrix * modelViewMatrix * vec4(position, 1.0);
+                }
+            `,
+            fragmentShader: `
+                varying vec3 vLocalDirection;
+
+                const float PI = 3.141592653589793;
+                const float TAU = 6.283185307179586;
+
+                vec3 hsvToRgb(vec3 c) {
+                    vec3 p = abs(fract(c.xxx + vec3(0.0, 0.6666667, 0.3333333)) * 6.0 - 3.0);
+                    vec3 rgb = clamp(p - 1.0, 0.0, 1.0);
+                    return c.z * mix(vec3(1.0), rgb, c.y);
+                }
+
+                void main() {
+                    vec3 direction = normalize(vLocalDirection);
+                    float longitude = atan(direction.z, direction.x);
+                    float latitude = asin(clamp(direction.y, -1.0, 1.0));
+
+                    // Color exists only on the grid. Longitude supplies the
+                    // compass direction while latitude distinguishes high/low.
+                    float hue = fract((longitude / TAU) + 0.5 + (direction.y + 1.0) * 0.16);
+                    vec3 rainbow = hsvToRgb(vec3(hue, 1.0, 1.0));
+
+                    float meridians = 1.0 - smoothstep(
+                        0.0,
+                        0.04,
+                        abs(sin(longitude * 18.0))
+                    );
+                    float parallels = 1.0 - smoothstep(
+                        0.0,
+                        0.04,
+                        abs(sin((latitude + PI * 0.5) * 18.0))
+                    );
+                    float equator = 1.0 - smoothstep(0.0, 0.018, abs(direction.y));
+                    float grid = max(max(meridians, parallels), equator);
+
+                    if (grid <= 0.001) discard;
+                    gl_FragColor = vec4(rainbow, grid * 0.48);
+                }
+            `,
+            side: THREE.BackSide,
+            depthTest: true,
+            depthWrite: false,
+            transparent: true,
+            toneMapped: false,
+        });
+
+        const skydome = new THREE.Mesh(geometry, material);
+        skydome.name = "VNCCS_DirectionalSkydome";
+        skydome.renderOrder = -1000;
+        skydome.frustumCulled = false;
+        skydome.visible = this.directionalSkydomeVisible;
+        skydome.onBeforeRender = () => {
+            if (this.meshCenter) {
+                skydome.position.copy(this.meshCenter);
+                skydome.updateMatrixWorld(true);
+            }
+        };
+
+        this.directionalSkydome = skydome;
+        this.scene.add(skydome);
+        this.setDirectionalSkydomeOrientation(
+            this.directionalSkydomeOrientation.yawDegrees,
+            this.directionalSkydomeOrientation.pitchDegrees,
+        );
+    }
+
+    setDirectionalSkydomeVisible(visible) {
+        this.directionalSkydomeVisible = visible !== false;
+        if (this.directionalSkydome) {
+            this.directionalSkydome.visible = this.directionalSkydomeVisible;
+        }
+        this.requestRender();
+    }
+
+    setDirectionalSkydomeOrientation(yawDegrees = 0, pitchDegrees = 0) {
+        const yaw = Number(yawDegrees) || 0;
+        const pitch = Number(pitchDegrees) || 0;
+        this.directionalSkydomeOrientation = {
+            yawDegrees: yaw,
+            pitchDegrees: pitch,
+        };
+
+        if (this.directionalSkydome && this.THREE) {
+            if (yaw === 0 && pitch === 0) {
+                this.directionalSkydome.quaternion.identity();
+            } else {
+                const yawQuaternion = new this.THREE.Quaternion().setFromAxisAngle(
+                    new this.THREE.Vector3(0, 1, 0),
+                    this.THREE.MathUtils.degToRad(yaw),
+                );
+                const pitchQuaternion = new this.THREE.Quaternion().setFromAxisAngle(
+                    new this.THREE.Vector3(1, 0, 0),
+                    this.THREE.MathUtils.degToRad(pitch),
+                );
+
+                // Apply compass direction first, then camera height around the
+                // screen-horizontal axis. This keeps the skydome horizon level
+                // instead of introducing roll when yaw and pitch are combined.
+                this.directionalSkydome.quaternion
+                    .copy(pitchQuaternion)
+                    .multiply(yawQuaternion)
+                    .normalize();
+            }
+        }
+        this.requestRender();
     }
 
     // === Light Management ===
@@ -1350,6 +1765,56 @@ export class PoseViewerCore {
         const THREE = this.THREE;
         if (!lightParams) return;
 
+        const sourceParams = lightParams.length
+            ? lightParams
+            : [{ type: 'ambient', color: '#ffffff', intensity: 0.5 }];
+        const signature = JSON.stringify(sourceParams.map((params) => ({
+            type: params?.type || '',
+            color: params?.color ?? '#ffffff',
+            intensity: Number(params?.intensity ?? (params?.type === 'ambient' ? 0.5 : 1.0)),
+            x: Number(params?.x ?? (params?.type === 'directional' ? 1 : 0)),
+            y: Number(params?.y ?? (params?.type === 'directional' ? 2 : 0)),
+            z: Number(params?.z ?? (params?.type === 'directional' ? 3 : 5)),
+            radius: Number(params?.radius ?? 100),
+        })));
+        if (signature === this._lightParamsSignature) return;
+
+        const matchesType = (light, params) => (
+            (params.type === 'ambient' && light?.isAmbientLight)
+            || (params.type === 'directional' && light?.isDirectionalLight)
+            || (params.type === 'point' && light?.isPointLight)
+        );
+        const setColor = (light, color) => {
+            if (!light?.color) return;
+            if (typeof color === 'string') light.color.set(color);
+            else if (Array.isArray(color)) light.color.setRGB(
+                Number(color[0] || 0) / 255,
+                Number(color[1] || 0) / 255,
+                Number(color[2] || 0) / 255,
+            );
+            else light.color.set(0xffffff);
+        };
+        const updateLight = (light, params) => {
+            setColor(light, params.color);
+            light.intensity = params.intensity ?? (params.type === 'ambient' ? 0.5 : 1.0);
+            if (params.type === 'directional') {
+                light.position.set(params.x ?? 1, params.y ?? 2, params.z ?? 3);
+            } else if (params.type === 'point') {
+                light.position.set(params.x ?? 0, params.y ?? 0, params.z ?? 5);
+                light.distance = params.radius ?? 100;
+            }
+        };
+
+        if (
+            this.lights?.length === sourceParams.length
+            && sourceParams.every((params, index) => matchesType(this.lights[index], params))
+        ) {
+            sourceParams.forEach((params, index) => updateLight(this.lights[index], params));
+            this._lightParamsSignature = signature;
+            this.requestRender();
+            return;
+        }
+
         // Remove existing managed lights
         if (this.lights && this.lights.length > 0) {
             for (const light of this.lights) {
@@ -1361,15 +1826,8 @@ export class PoseViewerCore {
 
         // Failsafe: if no lights are provided, or all were removed, add a default ambient light
         // to prevent black silhouettes. 
-        if (!lightParams || lightParams.length === 0) {
-            const defaultLight = new THREE.AmbientLight(0xffffff, 0.5);
-            this.scene.add(defaultLight);
-            this.lights.push(defaultLight);
-            return;
-        }
-
         // Create new lights from params
-        for (const params of lightParams) {
+        for (const params of sourceParams) {
             // Handle both hex string (#ffffff) and legacy RGB array formats
             let color;
             if (typeof params.color === 'string') {
@@ -1396,38 +1854,48 @@ export class PoseViewerCore {
             }
 
             if (light) {
+                updateLight(light, params);
                 this.scene.add(light);
                 this.lights.push(light);
             }
         }
 
+        this._lightParamsSignature = signature;
         this.requestRender();
     }
 
     animate() {
+        this._renderFrame = null;
         if (!this.initialized) return;
 
         // Damping requires continuous updates while active
-        if (this.orbit.enableDamping) {
-            this.orbit.update();
-        }
+        const dampingChanged = this.orbit?.enableDamping ? this.orbit.update() : false;
 
-        if (this._needsRender) {
+        if (this._needsRender || dampingChanged) {
             this._needsRender = false;
-            if (this.renderer) this.renderer.render(this.scene, this.camera);
-            this.options.onRender?.();
+            if (this.renderer) {
+                this.renderer.render(this.scene, this.camera);
+                this.options.onViewportRender?.();
+            }
         }
 
-        requestAnimationFrame(() => this.animate());
+        if (dampingChanged) this.requestRender();
     }
 
     requestRender() {
         this._needsRender = true;
+        if (!this.initialized || this._renderFrame) return;
+        this._renderFrame = requestAnimationFrame(() => this.animate());
     }
 
     handlePointerDown(e) {
         if (!this.initialized || !this.skinnedMesh) return;
         if (e.button !== 0) return;
+        if (this._hoverPointerFrame) {
+            cancelAnimationFrame(this._hoverPointerFrame);
+            this._hoverPointerFrame = null;
+        }
+        this._pendingHoverPointer = null;
 
         // CRITICAL: Force world matrices to update before capturing positions for IK
         this.skinnedMesh.updateMatrixWorld(true);
@@ -1436,13 +1904,17 @@ export class PoseViewerCore {
 
         if (this.transform.dragging) return;
         if (this.transform.axis) return;
+        // Move / Rotate character modes take priority over bone manipulation.
+        if (this.characterGizmo?.handleViewerPointerDown?.(e)) return;
 
         const rect = this.canvas.getBoundingClientRect();
         const x = ((e.clientX - rect.left) / rect.width) * 2 - 1;
         const y = -((e.clientY - rect.top) / rect.height) * 2 + 1;
 
-        const raycaster = new this.THREE.Raycaster();
-        raycaster.setFromCamera(new this.THREE.Vector2(x, y), this.camera);
+        const raycaster = this._raycaster || new this.THREE.Raycaster();
+        const pointer = this._pointerNdc || new this.THREE.Vector2();
+        pointer.set(x, y);
+        raycaster.setFromCamera(pointer, this.camera);
 
         // --- IK MODE: Check for pole target hit ---
         if (this.ikMode && this.ikController) {
@@ -1464,7 +1936,6 @@ export class PoseViewerCore {
 
         if (markerIntersects.length > 0) {
             // Sort by distance and pick the closest one
-            markerIntersects.sort((a, b) => a.distance - b.distance);
             const hitMarker = markerIntersects[0].object;
             const boneIdx = hitMarker.userData?.boneIndex;
             if (boneIdx !== -1 && this.boneList[boneIdx]) {
@@ -1484,6 +1955,7 @@ export class PoseViewerCore {
                             this.directDrag.active = true;
                             this.directDrag.chainKey = chainKey;
                             this.directDrag.effector = effectorObj;
+                            this.directDrag.effectorBone = this.bones?.[chainDef.effector] || null;
                             this.directDrag.plane = new this.THREE.Plane();
                             this.directDrag.offset = new this.THREE.Vector3();
                             this.directDrag.hasDragged = false;
@@ -1550,7 +2022,7 @@ export class PoseViewerCore {
             let nearest = null;
             let minD = Infinity;
 
-            const wPos = new this.THREE.Vector3();
+            const wPos = this._pointerWorldPosition || new this.THREE.Vector3();
             for (const b of this.boneList) {
                 b.getWorldPosition(wPos);
                 const d = point.distanceTo(wPos);
@@ -1583,6 +2055,7 @@ export class PoseViewerCore {
                             this.directDrag.active = true;
                             this.directDrag.chainKey = chainKey;
                             this.directDrag.effector = effectorObj;
+                            this.directDrag.effectorBone = this.bones?.[chainDef.effector] || null;
                             this.directDrag.plane = new this.THREE.Plane();
                             this.directDrag.offset = new this.THREE.Vector3();
                             this.directDrag.hasDragged = false;
@@ -1645,6 +2118,28 @@ export class PoseViewerCore {
         }
     }
 
+    schedulePointerMove(e) {
+        // Direct manipulation needs every event for input fidelity. Passive hover
+        // raycasts cannot produce more visible updates than the display refresh
+        // rate, so only process the latest hover event in each frame.
+        if (this.directDrag?.active || e.buttons !== 0 || this.transform?.dragging) {
+            this.handlePointerMove(e);
+            return;
+        }
+        this._pendingHoverPointer = {
+            clientX: e.clientX,
+            clientY: e.clientY,
+            buttons: e.buttons,
+        };
+        if (this._hoverPointerFrame) return;
+        this._hoverPointerFrame = requestAnimationFrame(() => {
+            this._hoverPointerFrame = null;
+            const pending = this._pendingHoverPointer;
+            this._pendingHoverPointer = null;
+            if (pending) this.handlePointerMove(pending);
+        });
+    }
+
     handlePointerMove(e) {
         if (!this.initialized || !this.skinnedMesh) return;
 
@@ -1656,16 +2151,29 @@ export class PoseViewerCore {
             }
         }
 
+        if (!this.directDrag?.active && e.buttons !== 0) return;
+        if (!this.directDrag?.active && (this.transform.dragging || this.characterGizmo?.suppressesBoneInput?.())) {
+            if (this.hoveredBoneName || this._hoveredHandSide) {
+                this.hoveredBoneName = null;
+                this._updateHoveredHand(null);
+                this.updateMarkers();
+                this.requestRender();
+            }
+            return;
+        }
+
         const rect = this.canvas.getBoundingClientRect();
         const x = ((e.clientX - rect.left) / rect.width) * 2 - 1;
         const y = -((e.clientY - rect.top) / rect.height) * 2 + 1;
 
-        const raycaster = new this.THREE.Raycaster();
-        raycaster.setFromCamera(new this.THREE.Vector2(x, y), this.camera);
+        const raycaster = this._raycaster || new this.THREE.Raycaster();
+        const pointer = this._pointerNdc || new this.THREE.Vector2();
+        pointer.set(x, y);
+        raycaster.setFromCamera(pointer, this.camera);
 
         // Process Direct Limb Dragging updates IK effector seamlessly in screen space
         if (this.directDrag && this.directDrag.active) {
-            const intersectPoint = new this.THREE.Vector3();
+            const intersectPoint = this._dragIntersectPoint || new this.THREE.Vector3();
             raycaster.ray.intersectPlane(this.directDrag.plane, intersectPoint);
 
             if (intersectPoint) {
@@ -1691,7 +2199,7 @@ export class PoseViewerCore {
 
                         // Snap true IK foot/hand effector target to its new dragged-along position
                         const chainDef = IK_CHAINS[this.directDrag.chainKey];
-                        const trueEffectorBone = this.boneList.find(b => b.name === chainDef.effector);
+                        const trueEffectorBone = this.directDrag.effectorBone || this.bones?.[chainDef.effector];
                         if (trueEffectorBone && this.directDrag.effector) {
                             trueEffectorBone.getWorldPosition(this.directDrag.effector.position);
                         }
@@ -1713,25 +2221,11 @@ export class PoseViewerCore {
         }
 
         // --- HOVER LOGIC ---
-        // Stop expensive raycasting if the user is holding ANY button (like right-click panning)
-        if (e.buttons !== 0) return;
-
-        // Skip hover if we are dragging via TransformControls
-        if (this.transform.dragging) {
-            if (this.hoveredBoneName || this._hoveredHandSide) {
-                this.hoveredBoneName = null;
-                this._updateHoveredHand(null);
-                this.updateMarkers();
-            }
-            return;
-        }
-
         let hitBone = null;
         let hoveredHandSide = null;
 
         const markerIntersects = raycaster.intersectObjects(this._getRaycastableJointMarkers(), false);
         if (markerIntersects.length > 0) {
-            markerIntersects.sort((a, b) => a.distance - b.distance);
             const hitMarker = markerIntersects[0].object;
             const boneIdx = hitMarker.userData?.boneIndex;
             if (boneIdx !== -1 && this.boneList[boneIdx]) {
@@ -1744,7 +2238,7 @@ export class PoseViewerCore {
                 let nearest = null;
                 let minD = Infinity;
 
-                const wPos = new this.THREE.Vector3();
+                const wPos = this._pointerWorldPosition || new this.THREE.Vector3();
                 for (const b of this.boneList) {
                     b.getWorldPosition(wPos);
                     const d = point.distanceTo(wPos);
@@ -1772,14 +2266,20 @@ export class PoseViewerCore {
         }
     }
 
-    handlePointerUp(e) {
+    handlePointerUp(e, { cancelled = false } = {}) {
         if (!this.initialized || !this.skinnedMesh) return;
+        if (this._hoverPointerFrame) {
+            cancelAnimationFrame(this._hoverPointerFrame);
+            this._hoverPointerFrame = null;
+        }
+        this._pendingHoverPointer = null;
 
         if (this.directDrag && this.directDrag.active) {
-            const dragged = !!this.directDrag.hasDragged;
+            const dragged = cancelled || !!this.directDrag.hasDragged;
             const clickedBone = this.directDrag.clickedBone || null;
             this.directDrag.active = false;
             this.directDrag.effector = null;
+            this.directDrag.effectorBone = null;
             this.directDrag.chainKey = null;
             this.directDrag.clickedBone = null;
             this.directDrag.hasDragged = false;
@@ -1806,9 +2306,11 @@ export class PoseViewerCore {
 
             this.transform.detach();
             if (dragged) {
-                this.selectedBone = null;
                 this.hoveredBoneName = null;
-                this.updateMarkers();
+                if (!this.deselectBone({ source: 'viewer' })) {
+                    this.updateMarkers();
+                    this.requestRender();
+                }
             } else if (clickedBone) {
                 this.selectBone(clickedBone);
             }
@@ -1817,8 +2319,27 @@ export class PoseViewerCore {
         }
     }
 
-    selectBone(bone) {
-        if (this.selectedBone === bone) return;
+    _emitBoneSelectionChange(previousBone, source) {
+        const callback = this.options?.onBoneSelectionChange;
+        if (typeof callback !== 'function' || this._emittingBoneSelectionChange) return;
+
+        this._emittingBoneSelectionChange = true;
+        try {
+            callback({
+                boneName: this.selectedBone?.name || null,
+                previousBoneName: previousBone?.name || null,
+                source,
+            });
+        } catch (error) {
+            if (typeof this.options?.onError === 'function') this.options.onError(error);
+        } finally {
+            this._emittingBoneSelectionChange = false;
+        }
+    }
+
+    selectBone(bone, { source = 'viewer' } = {}) {
+        if (!bone || !this.transform || this.selectedBone === bone) return false;
+        const previousBone = this.selectedBone;
         this.selectedBone = bone;
 
         // Attach transform for rotation (FK)
@@ -1830,13 +2351,95 @@ export class PoseViewerCore {
         if (this.selectedIKEffector) {
             this.selectedIKEffector = null;
         }
+        this.requestRender();
+        this._emitBoneSelectionChange(previousBone, source);
+        return true;
     }
 
-    deselectBone() {
-        if (!this.selectedBone) return;
+    deselectBone({ source = 'viewer' } = {}) {
+        if (!this.selectedBone) return false;
+        const previousBone = this.selectedBone;
         this.selectedBone = null;
-        this.transform.detach();
+        this.transform?.detach();
         this.updateMarkers();
+        this.requestRender();
+        this._emitBoneSelectionChange(previousBone, source);
+        return true;
+    }
+
+    /**
+     * Select a skeleton bone without needing access to the Three.js Bone object.
+     * Passing null (or an empty string) clears the selection. Unknown names are
+     * rejected without changing the current selection.
+     */
+    selectBoneByName(name) {
+        if (name === null || name === undefined || name === '') {
+            this.deselectBone({ source: 'external' });
+            return true;
+        }
+        if (typeof name !== 'string') return false;
+        if (!this.initialized || !this.transform) return false;
+
+        const bone = this.bones?.[name] || this.boneList?.find(item => item?.name === name);
+        if (!bone) return false;
+
+        this.selectBone(bone, { source: 'external' });
+        return true;
+    }
+
+    /**
+     * Return a compact editing context for the timeline Focus view: the
+     * selected bone, its IK chain, ancestors, and direct children. Keeping
+     * descendants to one level prevents selecting the pelvis from expanding
+     * the entire skeleton.
+     */
+    getBoneTimelineContext(name) {
+        if (typeof name !== 'string' || !this.bones?.[name]) return [];
+        const result = [];
+        const seen = new Set();
+        const add = boneName => {
+            if (!boneName || seen.has(boneName) || !this.bones?.[boneName]) return;
+            seen.add(boneName);
+            result.push(boneName);
+        };
+
+        add(name);
+        const chainKey = this.ikController?.getChainForBone?.(name);
+        const chain = chainKey ? IK_CHAINS[chainKey] : null;
+        for (const boneName of chain?.bones || []) add(boneName);
+        add(chain?.effector);
+        add(chain?.poleBone);
+
+        let parentName = this.bones[name]?.userData?.parentName;
+        while (parentName && this.bones[parentName]) {
+            add(parentName);
+            parentName = this.bones[parentName]?.userData?.parentName;
+        }
+        for (const bone of this.boneList || []) {
+            if (bone?.userData?.parentName === name) add(bone.name);
+        }
+        return result;
+    }
+
+    /**
+     * Add a timeline-driven marker highlight. This is deliberately independent
+     * from pointer hover and never selects a bone or attaches TransformControls.
+     */
+    setExternalHoveredBone(name) {
+        if (name !== null && name !== undefined && name !== '') {
+            if (typeof name !== 'string') return false;
+            const bone = this.bones?.[name] || this.boneList?.find(item => item?.name === name);
+            if (!bone) return false;
+            name = bone.name;
+        } else {
+            name = null;
+        }
+
+        if (this.externalHoveredBoneName === name) return true;
+        this.externalHoveredBoneName = name;
+        this.updateMarkers();
+        this.requestRender();
+        return true;
     }
 
     // === IK Methods ===
@@ -1880,7 +2483,7 @@ export class PoseViewerCore {
         }
 
         this.selectedPoleTarget = poleMesh;
-        poleMesh.material?.color.setHex(0xffff00); // Yellow when selected
+        poleMesh.material.color.setHex(0xffff00); // Yellow when selected
 
         // Attach transform to the pole mesh (translate mode)
         this.transform.setMode("translate");
@@ -1905,8 +2508,10 @@ export class PoseViewerCore {
 
         // Deselect any bone and update markers
         if (this.selectedBone) {
+            const previousBone = this.selectedBone;
             this.selectedBone = null;
             this.updateMarkers();
+            this._emitBoneSelectionChange(previousBone, 'ik');
         }
 
 
@@ -1914,7 +2519,7 @@ export class PoseViewerCore {
 
     deselectPoleTarget() {
         if (this.selectedPoleTarget) {
-            this.selectedPoleTarget.material?.color.setHex(0xff8800);
+            this.selectedPoleTarget.material.color.setHex(0xff8800);
             this.selectedPoleTarget = null;
         }
         this.transform.detach();
@@ -2107,6 +2712,7 @@ export class PoseViewerCore {
         // Force immediate render
         if (this.renderer && this.scene && this.camera) {
             this.renderer.render(this.scene, this.camera);
+            this.options.onViewportRender?.();
         }
     }
 
@@ -2361,10 +2967,14 @@ export class PoseViewerCore {
 
         // Add hovered bone and its chain (if it doesn't overlap with selection)
         let hoveredBones = new Set();
-        if (this.hoveredBoneName) {
-            hoveredBones.add(this.hoveredBoneName);
+        const hoveredBoneNames = new Set([
+            this.hoveredBoneName,
+            this.externalHoveredBoneName,
+        ].filter(Boolean));
+        for (const hoveredBoneName of hoveredBoneNames) {
+            hoveredBones.add(hoveredBoneName);
             if (this.ikMode && this.ikController) {
-                const chainKey = this.ikController.getChainForBone(this.hoveredBoneName);
+                const chainKey = this.ikController.getChainForBone(hoveredBoneName);
                 if (chainKey && this.ikController.getMode(chainKey) === 'ik') {
                     const chainDef = IK_CHAINS[chainKey];
                     if (chainDef.bones) chainDef.bones.forEach(b => hoveredBones.add(b));
@@ -2406,16 +3016,41 @@ export class PoseViewerCore {
     }
 
     resize(w, h) {
+        if (!(w > 0 && h > 0)) return;
+        const profile = typeof this.options?.profileResizePhase === 'function'
+            ? this.options.profileResizePhase
+            : (_name, callback) => callback();
         this.width = w;
         this.height = h;
-        // Pass false to NOT update canvas CSS style (CSS 100% rule handles that).
-        // This prevents layout thrashing in ComfyUI node2.0 mode.
-        if (this.renderer) this.renderer.setSize(w, h, false);
-        if (this.camera) {
-            this.camera.aspect = w / h;
-            this.camera.updateProjectionMatrix();
+        this._viewportSizeObserved = true;
+
+        // WebGLRenderer.setSize() reallocates the antialiased preserved drawing
+        // buffer. Doing that for every node-resize tick is the main difference
+        // from the lightweight UniCanvas 2D path. Allocate once at the first real
+        // DOM size, then keep the editor buffer stable. CSS still fills the panel;
+        // updating camera.aspect below compensates for its current shape, so the
+        // mannequin keeps correct proportions without repeated GPU allocations.
+        if (this.renderer && !this._viewportBufferLocked) {
+            profile("Three WebGL buffer allocation", () => {
+                this.renderer.setSize(w, h, false);
+            });
+            this._viewportBufferLocked = true;
         }
-        this.requestRender();
+        if (this.camera) {
+            profile("Three camera projection", () => {
+                this.camera.aspect = w / h;
+                this.camera.updateProjectionMatrix();
+            });
+        }
+        if (this.initialized && this.renderer && this.scene && this.camera) {
+            profile("Three renderer.render", () => {
+                this.renderer.render(this.scene, this.camera);
+            });
+            this._needsRender = false;
+            this.options.onViewportRender?.();
+        } else {
+            this.requestRender();
+        }
     }
 
     loadData(data, keepCamera = false) {
@@ -2425,6 +3060,20 @@ export class PoseViewerCore {
         }
         if (!data || !data.vertices || !data.bones) return;
 
+        // A model refresh replaces every Three.js Bone instance. Preserve the
+        // logical selection by name, but detach from the obsolete skeleton
+        // before disposing it so TransformControls cannot retain a stale bone.
+        const selectedBoneName = this.selectedBone?.name || null;
+        this.transform?.detach();
+        this.selectedBone = null;
+        this.selectedIKEffector = null;
+        this.selectedPoleTarget = null;
+        this.hoveredBoneName = null;
+        // Hand hover helpers capture Bone instances in their render callback,
+        // so dispose them before replacing the skeleton.
+        this._updateHoveredHand(null);
+        this.hideHandHighlightRing();
+        this.unhighlightHandMarkers();
         this._cleanupPrevious();
 
         const { geometry, vertices, indices } = this._initMeshGeometry(data);
@@ -2434,6 +3083,7 @@ export class PoseViewerCore {
         geometry.computeBoundingBox();
         const center = geometry.boundingBox.getCenter(new THREE.Vector3());
         this.meshCenter = center.clone();
+        if (!this.sceneCameraTarget) this.sceneCameraTarget = center.clone();
         const size = geometry.boundingBox.getSize(new THREE.Vector3());
         if (!keepCamera && size.length() > 0.1 && this.orbit) {
             this.orbit.target.copy(center);
@@ -2459,14 +3109,29 @@ export class PoseViewerCore {
         if (this.handScale !== 1.0) {
             this.updateHandScale(this.handScale);
         }
+        if (this.footScale !== 1.0) {
+            this.updateFootScale(this.footScale);
+        }
         this.applyBoneLengthScales();
         this._cacheShapedRestBonePositions();
 
         this._initIKHelpers();
+        if (selectedBoneName && this.bones?.[selectedBoneName]) {
+            this.selectBone(this.bones[selectedBoneName], { source: 'external' });
+        }
+        if (this.externalHoveredBoneName && !this.bones?.[this.externalHoveredBoneName]) {
+            this.externalHoveredBoneName = null;
+        }
+        // Re-apply both restored selection and timeline hover to the freshly
+        // created marker meshes, even when there was no selected bone.
+        this.updateMarkers();
         this.requestRender();
     }
 
     _cleanupPrevious() {
+        this.skeleton?.dispose?.();
+        this.skeletonHelper?.geometry?.dispose?.();
+        this.skeletonHelper?.material?.dispose?.();
         if (this.skinnedMesh) {
             this.scene.remove(this.skinnedMesh);
             this.skinnedMesh.geometry.dispose();
@@ -2493,6 +3158,179 @@ export class PoseViewerCore {
         return { geometry, vertices, indices };
     }
 
+    _skinTextureFilename(skinType) {
+        return {
+            "naked": "skin.png",
+            "naked_marks": "skin_marks.png",
+            "dummy_white": "skin_dummy.png"
+        }[skinType] || "skin_dummy.png";
+    }
+
+    _markSkinTextureReady() {
+        this._resolveSkinTexture?.(false);
+        this._resolveSkinTexture = null;
+        this._skinTextureReady = true;
+        this._skinTexturePromise = Promise.resolve(true);
+    }
+
+    _loadSkinTexture(skinType, onReady) {
+        const token = ++this._skinTextureLoadToken;
+        this._resolveSkinTexture?.(false);
+        const skinFile = this._skinTextureFilename(skinType);
+        this._skinTextureReady = false;
+
+        const promise = new Promise((resolve) => {
+            this._resolveSkinTexture = resolve;
+            const texLoader = new this.THREE.TextureLoader();
+            texLoader.load(
+                `${EXTENSION_URL}textures/${skinFile}?v=${Date.now()}`,
+                (tex) => {
+                    if (token !== this._skinTextureLoadToken || !this.initialized) {
+                        tex?.dispose?.();
+                        resolve(false);
+                        return;
+                    }
+                    const previousTexture = this.cachedSkinTexture;
+                    this.cachedSkinTexture = tex;
+                    this.cachedSkinType = skinType;
+                    this._cachedSkinTextureReady = true;
+                    onReady?.(tex);
+                    if (previousTexture !== tex) previousTexture?.dispose?.();
+                    this._skinTextureReady = true;
+                    this.requestRender();
+                    resolve(true);
+                },
+                undefined,
+                (error) => {
+                    if (token === this._skinTextureLoadToken) {
+                        // The untextured material has a neutral fallback color,
+                        // so capture can continue without producing a silhouette.
+                        this._skinTextureReady = true;
+                        console.error(`Failed to load skin texture: ${skinFile}`, error);
+                    }
+                    resolve(false);
+                },
+            );
+        });
+        this._skinTexturePromise = promise;
+        return promise;
+    }
+
+    updateBodyVertices(
+        vertices,
+        bonePositions = null,
+        landmarks = null,
+        landmarkIndices = null,
+        indices = null,
+    ) {
+        if (!this.initialized || !this.skinnedMesh || !this.skinnedMesh.geometry || !vertices) return false;
+        const samSource = this._getNativeSAMSource();
+        const useSAMCamera = !!this._samProjectionCameraFrame;
+        const geometry = this.skinnedMesh.geometry;
+        const position = geometry.getAttribute('position');
+        if (!position || position.array.length !== vertices.length) return false;
+
+        const savedRotations = new Map();
+        let savedMeshRotation = null;
+        let savedMeshPosition = null;
+        let savedMeshScale = null;
+        if (bonePositions && this.boneList?.length && bonePositions.length >= this.boneList.length * 6) {
+            for (const bone of this.boneList) {
+                savedRotations.set(bone.name, bone.rotation.clone());
+                bone.rotation.set(0, 0, 0);
+            }
+            savedMeshRotation = this.skinnedMesh.rotation.clone();
+            savedMeshPosition = this.skinnedMesh.position.clone();
+            savedMeshScale = this.skinnedMesh.scale.clone();
+            // The original bind pose is created before a character-specific
+            // X/Y/Zoom transform is applied. Recalculate inverses in that same
+            // neutral mesh space or the skin cancels the character transform
+            // while SkeletonHelper continues to follow the transformed bones.
+            this.skinnedMesh.rotation.set(0, 0, 0);
+            this.skinnedMesh.position.set(0, 0, 0);
+            this.skinnedMesh.scale.set(1, 1, 1);
+        }
+
+        position.array.set(vertices);
+        position.needsUpdate = true;
+        if (indices && indices.length) {
+            geometry.setIndex(new this.THREE.BufferAttribute(new Uint32Array(indices), 1));
+        }
+        geometry.computeVertexNormals();
+        geometry.computeBoundingBox();
+        geometry.computeBoundingSphere();
+        if (geometry.boundingBox && this.THREE) {
+            if (!this.meshCenter) this.meshCenter = new this.THREE.Vector3();
+            geometry.boundingBox.getCenter(this.meshCenter);
+        }
+
+        if (bonePositions && this.boneList?.length && bonePositions.length >= this.boneList.length * 6) {
+            for (let i = 0; i < this.boneList.length; i++) {
+                const bone = this.boneList[i];
+                const offset = i * 6;
+                const head = [
+                    bonePositions[offset],
+                    bonePositions[offset + 1],
+                    bonePositions[offset + 2],
+                ];
+                const tail = [
+                    bonePositions[offset + 3],
+                    bonePositions[offset + 4],
+                    bonePositions[offset + 5],
+                ];
+                bone.userData.headPos = head;
+                bone.userData.tailPos = tail;
+
+                const parentName = bone.userData.parentName;
+                const parent = parentName ? this.bones?.[parentName] : null;
+                if (parent?.userData?.headPos) {
+                    const parentHead = parent.userData.headPos;
+                    bone.position.set(
+                        head[0] - parentHead[0],
+                        head[1] - parentHead[1],
+                        head[2] - parentHead[2]
+                    );
+                } else {
+                    bone.position.set(head[0], head[1], head[2]);
+                }
+
+                if (this.initialBoneStates?.[bone.name]) {
+                    this.initialBoneStates[bone.name].position.copy(bone.position);
+                }
+            }
+
+            this.skinnedMesh.updateMatrixWorld(true);
+            for (const bone of this.boneList) bone.updateMatrixWorld(true);
+            if (this.skeleton?.calculateInverses) {
+                this.skeleton.calculateInverses();
+            }
+
+            for (const bone of this.boneList) {
+                const rotation = savedRotations.get(bone.name);
+                if (rotation) bone.rotation.copy(rotation);
+            }
+            if (savedMeshRotation) this.skinnedMesh.rotation.copy(savedMeshRotation);
+            if (savedMeshPosition) this.skinnedMesh.position.copy(savedMeshPosition);
+            if (savedMeshScale) this.skinnedMesh.scale.copy(savedMeshScale);
+            this.skinnedMesh.updateMatrixWorld(true);
+            if (this.skeleton) this.skeleton.update();
+            this.applyBoneLengthScales();
+            this._cacheShapedRestBonePositions();
+            this.updateIKEffectorPositions?.();
+        }
+
+        if (landmarks && typeof landmarks === 'object') {
+            this.modelLandmarks = landmarks;
+        }
+        if (landmarkIndices && typeof landmarkIndices === 'object') {
+            this.modelLandmarkIndices = landmarkIndices;
+        }
+        if (samSource) this._applyNativeSAMPose(samSource, useSAMCamera);
+
+        this.requestRender();
+        return true;
+    }
+
     _initSkeleton(data, geometry, vertices) {
         const THREE = this.THREE;
         this.bones = {};
@@ -2502,7 +3340,11 @@ export class PoseViewerCore {
         for (const bData of data.bones) {
             const bone = new THREE.Bone();
             bone.name = bData.name;
-            bone.userData = { headPos: bData.headPos, parentName: bData.parent };
+            bone.userData = {
+                headPos: bData.headPos,
+                tailPos: bData.tailPos,
+                parentName: bData.parent,
+            };
             bone.position.set(bData.headPos[0], bData.headPos[1], bData.headPos[2]);
             this.bones[bone.name] = bone;
             this.boneList.push(bone);
@@ -2521,7 +3363,6 @@ export class PoseViewerCore {
             }
         }
 
-        this.shapedBoneRestPositions = {};
         this.initialBoneStates = {};
         for (const bone of this.boneList) {
             this.initialBoneStates[bone.name] = {
@@ -2529,15 +3370,26 @@ export class PoseViewerCore {
                 rotation: bone.rotation.clone()
             };
         }
+        this.shapedBoneRestPositions = Object.fromEntries(
+            this.boneList.map(bone => [bone.name, bone.position.clone()]),
+        );
 
         this.skeleton = new THREE.Skeleton(this.boneList);
 
         const vCount = vertices.length / 3;
-        const skinInds = new Float32Array(vCount * 4);
-        const skinWgts = new Float32Array(vCount * 4);
+        let skinInds = new Uint16Array(vCount * 4);
+        let skinWgts = new Float32Array(vCount * 4);
         const boneHeads = this.boneList.map(b => b.userData.headPos);
 
-        if (data.weights) {
+        if (
+            data.skinIndices
+            && data.skinWeights
+            && data.skinIndices.length === vCount * 4
+            && data.skinWeights.length === vCount * 4
+        ) {
+            skinInds = new Uint16Array(data.skinIndices);
+            skinWgts = new Float32Array(data.skinWeights);
+        } else if (data.weights) {
             const vWeights = new Array(vCount).fill(null).map(() => []);
             const boneMap = {};
             this.boneList.forEach((b, i) => boneMap[b.name] = i);
@@ -2590,41 +3442,27 @@ export class PoseViewerCore {
         }
 
         const skinType = this.currentSkinType || "dummy_white";
-        const skinFile = {
-            "naked": "skin.png",
-            "naked_marks": "skin_marks.png",
-            "dummy_white": "skin_dummy.png"
-        }[skinType] || "skin_dummy.png";
-
-        let skinTex;
-        if (this.cachedSkinTexture && this.cachedSkinType === skinType) {
-            skinTex = this.cachedSkinTexture;
-        } else {
-            const texLoader = new THREE.TextureLoader();
-            this.cachedSkinTextureReady = new Promise((resolve) => {
-                skinTex = texLoader.load(`${EXTENSION_URL}textures/${skinFile}?v=${Date.now()}`,
-                    () => {
-                        resolve(true);
-                        this.requestRender();
-                    },
-                    undefined,
-                    (err) => {
-                        resolve(false);
-                        console.error("Texture failed to load", err);
-                    }
-                );
-            });
-            this.cachedSkinTexture = skinTex;
-            this.cachedSkinType = skinType;
-        }
+        const textureSkinningEnabled = this.options.enableTextureSkinning
+            && this.options.skinMode !== 'flat_color';
+        const skinTex = textureSkinningEnabled
+            && this._cachedSkinTextureReady
+            && this.cachedSkinTexture
+            && this.cachedSkinType === skinType
+            ? this.cachedSkinTexture
+            : null;
 
         const material = new THREE.MeshPhongMaterial({
-            map: skinTex, color: 0xffffff, specular: 0x111111, shininess: 5, side: THREE.DoubleSide
+            map: skinTex,
+            // Never bind TextureLoader's not-yet-loaded placeholder: sampling
+            // it produces the black Pose Manager silhouettes seen on startup.
+            color: skinTex ? 0xffffff : (textureSkinningEnabled ? 0xc8b5aa : 0xaaaaaa),
+            specular: 0x111111,
+            shininess: 5,
+            side: THREE.DoubleSide
         });
-        material.extensions = { derivatives: true };
+
         const lineartUniforms = preparePoseLineart(THREE, geometry, this.boneList);
 
-        // Share the style uniform with posed snapshots and rebuilt body meshes.
         material.onBeforeCompile = (shader) => {
             Object.assign(shader.uniforms, lineartUniforms);
             shader.uniforms.poseRenderStyle = this.renderStyleUniform;
@@ -2661,8 +3499,20 @@ export class PoseViewerCore {
         rootBones.forEach(b => this.skinnedMesh.add(b));
         this.skinnedMesh["bind"](this.skeleton);
         this.scene.add(this.skinnedMesh);
+        this._applyCharacterTransform(this.skinnedMesh, this.activeCharacterAppearance?.transform);
+        this._applyActiveCharacterColor();
         this.skeletonHelper = new THREE.SkeletonHelper(this.skinnedMesh);
         this.scene.add(this.skeletonHelper);
+
+        if (!textureSkinningEnabled || skinTex) {
+            this._skinTextureLoadToken += 1;
+            this._markSkinTextureReady();
+        } else {
+            this._loadSkinTexture(skinType, (tex) => {
+                if (this.skinnedMesh?.material !== material) return;
+                this._applyTextureToAllCharacters(tex);
+            });
+        }
     }
 
     _createJointMarkers() {
@@ -2738,19 +3588,20 @@ export class PoseViewerCore {
         this.requestRender();
     }
 
+    updateFootScale(scale) {
+        this.footScale = scale;
+        for (const bone of this.boneList) {
+            const n = bone.name.toLowerCase();
+            if (n === 'foot_l' || n === 'foot_r') {
+                bone.scale.set(scale, scale, scale);
+            }
+        }
+        this.requestRender();
+    }
+
     _lengthSliderToScale(value) {
         const v = Number.isFinite(Number(value)) ? Number(value) : 0.5;
         return Math.max(0.25, Math.min(2.0, 0.5 + v));
-    }
-
-    _cacheShapedRestBonePositions(boneNames = null) {
-        if (!this.shapedBoneRestPositions) this.shapedBoneRestPositions = {};
-        const names = boneNames ? new Set(boneNames) : null;
-        for (const bone of this.boneList || []) {
-            if (!names || names.has(bone.name)) {
-                this.shapedBoneRestPositions[bone.name] = bone.position.clone();
-            }
-        }
     }
 
     _setBoneOffsetScale(childName, scale) {
@@ -2815,6 +3666,16 @@ export class PoseViewerCore {
         return [];
     }
 
+    _cacheShapedRestBonePositions(boneNames = null) {
+        if (!this.shapedBoneRestPositions) this.shapedBoneRestPositions = {};
+        const names = boneNames ? new Set(boneNames) : null;
+        for (const bone of this.boneList || []) {
+            if (!names || names.has(bone.name)) {
+                this.shapedBoneRestPositions[bone.name] = bone.position.clone();
+            }
+        }
+    }
+
     updateBoneLengthScale(group, value) {
         if (!this.boneLengthParams) {
             this.boneLengthParams = {
@@ -2869,64 +3730,34 @@ export class PoseViewerCore {
         this.updateBoneLengthScale('spine', this.boneLengthParams.spine ?? 0.5);
     }
 
-    async prepareSkinForCapture() {
-        const material = this.skinnedMesh?.material;
-        // A TextureLoader placeholder has no image until the load completes.
-        if (!material?.map || material.map.image) return;
-        if (await this.cachedSkinTextureReady || this.skinnedMesh?.material !== material) return;
-        material.map = null;
-        material.color.setHex(0xaaaaaa);
-        material.needsUpdate = true;
-    }
-
-    setRenderStyle(style) {
-        const styles = { original: 0, clay: 1, lineart: 2 };
-        this.renderStyle = Object.hasOwn(styles, style) ? style : 'original';
-        this.renderStyleUniform.value = styles[this.renderStyle];
-        this.requestRender();
-        return this.renderStyle;
-    }
-
     setSkinTexture(skinType) {
         this.currentSkinType = skinType;
         if (!this.skinnedMesh) return;
 
         // Check configuration bypass flags to protect embedding apps (e.g WebGL Error Contexts)
         if (!this.options.enableTextureSkinning || this.options.skinMode === 'flat_color') {
-            if (this.skinnedMesh.material.map) {
-                this.skinnedMesh.material.map.dispose();
-                this.skinnedMesh.material.map = null;
-            }
-            this.skinnedMesh.material.color.setHex(0xaaaaaa);
-            this.skinnedMesh.material.needsUpdate = true;
-            this.requestRender();
+            // Maps are cache-owned and may still be referenced by a passive
+            // rig. Detach them from every character without disposing here.
+            this._applyTextureToAllCharacters(null);
+            this._skinTextureLoadToken += 1;
+            this._markSkinTextureReady();
             return;
         }
 
-        const skinFile = {
-            "naked": "skin.png",
-            "naked_marks": "skin_marks.png",
-            "dummy_white": "skin_dummy.png"
-        }[skinType] || "skin_dummy.png";
+        if (
+            this._cachedSkinTextureReady
+            && this.cachedSkinTexture
+            && this.cachedSkinType === skinType
+        ) {
+            this._applyTextureToAllCharacters(this.cachedSkinTexture);
+            this._skinTextureLoadToken += 1;
+            this._markSkinTextureReady();
+            return;
+        }
 
-        const THREE = this.THREE;
-        const texLoader = new THREE.TextureLoader();
-        texLoader.load(`${EXTENSION_URL}textures/${skinFile}?v=${Date.now()}`,
-            (tex) => {
-                // Dispose old texture to prevent memory leaks
-                if (this.skinnedMesh.material.map) {
-                    this.skinnedMesh.material.map.dispose();
-                }
-                this.skinnedMesh.material.map = tex;
-                this.skinnedMesh.material.needsUpdate = true;
-                this.cachedSkinTexture = tex;
-                this.cachedSkinType = skinType;
-
-                this.requestRender();
-            },
-            undefined,
-            (err) => console.error(`Failed to load skin texture: ${skinFile}`, err)
-        );
+        this._loadSkinTexture(skinType, (tex) => {
+            this._applyTextureToAllCharacters(tex);
+        });
     }
 
     // === Pose State Management ===
@@ -2987,8 +3818,6 @@ export class PoseViewerCore {
             // SAM IK may translate joint roots (notably the two hip sockets).
             // These local offsets are pose data and must survive editor commit.
             bonePositions,
-            boneLengthParams: { ...this.boneLengthParams },
-            proportions: { head: this.headScale, arm: this.armScale, hand: this.handScale },
             modelRotation: [this.modelRotation.x, this.modelRotation.y, this.modelRotation.z],
             camera: {
                 posX: this.camera.position.x,
@@ -3005,12 +3834,19 @@ export class PoseViewerCore {
             // Pole target positions
             poleTargetPositions,
             // Hip bone positions (for undo)
-            hipBonePosition
+            hipBonePosition,
+            ...(this._getNativeSAMSource() ? { samSource: this._nativeSAMSource } : {}),
         };
     }
 
+    getHistoryPose() {
+        const pose = this.getPose();
+        const editorState = this.options?.captureHistoryContext?.();
+        return editorState ? { ...pose, editorState } : pose;
+    }
+
     recordState() {
-        const state = this.getPose();
+        const state = this.getHistoryPose();
         // Avoid duplicate states if possible, but for drag start it's fine
         this.history.push(JSON.stringify(state));
         if (this.history.length > this.maxHistory) {
@@ -3022,27 +3858,31 @@ export class PoseViewerCore {
     undo() {
         if (this.history.length === 0) return;
 
-        const current = JSON.stringify(this.getPose());
+        const current = JSON.stringify(this.getHistoryPose());
         this.future.push(current);
 
         const prev = JSON.parse(this.history.pop());
         this.setPose(prev);
+        this.options?.onHistoryRestore?.(prev);
 
         // Sync after undo
         if (this.syncCallback) this.syncCallback();
+        else this.dispatchPoseChange();
     }
 
     redo() {
         if (this.future.length === 0) return;
 
-        const current = JSON.stringify(this.getPose());
+        const current = JSON.stringify(this.getHistoryPose());
         this.history.push(current);
 
         const next = JSON.parse(this.future.pop());
         this.setPose(next);
+        this.options?.onHistoryRestore?.(next);
 
         // Sync after redo
         if (this.syncCallback) this.syncCallback();
+        else this.dispatchPoseChange();
     }
 
     setPose(pose, preserveCamera = false) {
@@ -3050,17 +3890,6 @@ export class PoseViewerCore {
 
         const bones = pose.bones || {};
         const bonePositions = pose.bonePositions || {};
-        if (pose.proportions) {
-            for (const [key, method] of [['head', 'updateHeadScale'], ['arm', 'updateArmScale'], ['hand', 'updateHandScale']]) {
-                const scale = pose.proportions[key];
-                if (Number.isFinite(scale) && scale > 0) this[method](scale);
-            }
-        }
-        if (pose.boneLengthParams) {
-            for (const [group, value] of Object.entries(pose.boneLengthParams)) {
-                if (Number.isFinite(value)) this.updateBoneLengthScale(group, value);
-            }
-        }
         const modelRot = pose.modelRotation || [0, 0, 0];
         const ikPositions = pose.ikEffectorPositions || {};
 
@@ -3173,8 +4002,25 @@ export class PoseViewerCore {
         if (this.skeleton) {
             this.skeleton.update();
         }
+        if (pose.samSource) {
+            this._applyNativeSAMPose(pose.samSource);
+        } else if (this._nativeSAMSource) {
+            this._nativeSAMSource = null;
+            this._nativeSAMPoseFrame = null;
+            this._nativeSAMPoseBones = null;
+            this.clearSAMMeshOverlay();
+        }
+        if (Object.hasOwn(pose.cameraParams || {}, "sam_projection")) {
+            this.setSAMProjectionCameraFrame(normalizeSAMProjectionFrame(pose.cameraParams.sam_projection));
+        }
 
         this.requestRender();
+    }
+
+    setCaptureLens(params) {
+        const lens = normalizeCaptureLens(params);
+        this.captureLens = { ...lens };
+        return lens;
     }
 
     setCameraParams(params) {
@@ -3571,6 +4417,268 @@ export class PoseViewerCore {
         this.requestRender();
     }
 
+    _normalizedCharacterTransform(transform = {}) {
+        const finite = (value, fallback) => Number.isFinite(Number(value)) ? Number(value) : fallback;
+        return {
+            x: Math.max(-50, Math.min(50, finite(transform.x ?? transform.offset_x, 0))),
+            y: Math.max(-50, Math.min(50, finite(transform.y ?? transform.offset_y, 0))),
+            z: Math.max(-40, Math.min(40, finite(transform.z ?? transform.depth, 0))),
+            zoom: Math.max(0.1, Math.min(7, finite(transform.zoom ?? transform.scale, 1))),
+        };
+    }
+
+    _normalizedCharacterColor(color) {
+        const text = String(color || "").trim();
+        if (/^#[0-9a-f]{6}$/i.test(text)) return text.toLowerCase();
+        if (/^#[0-9a-f]{3}$/i.test(text)) {
+            return `#${text[1]}${text[1]}${text[2]}${text[2]}${text[3]}${text[3]}`.toLowerCase();
+        }
+        return "#ffffff";
+    }
+
+    _applyCharacterTransform(mesh, transform = {}) {
+        if (!mesh) return;
+        const normalized = this._normalizedCharacterTransform(transform);
+        mesh.position.set(normalized.x, normalized.y, normalized.z);
+        mesh.scale.setScalar(normalized.zoom);
+        mesh.updateMatrixWorld(true);
+    }
+
+    _applyMaterialCharacterColor(material, color) {
+        if (!material) return;
+        const normalized = this._normalizedCharacterColor(color);
+        const materials = Array.isArray(material) ? material : [material];
+        for (const item of materials) {
+            item?.color?.set?.(normalized);
+            if (item) item.needsUpdate = true;
+        }
+    }
+
+    _applyActiveCharacterColor() {
+        if (!this.skinnedMesh?.material) return;
+        this._applyMaterialCharacterColor(
+            this.skinnedMesh.material,
+            this.activeCharacterAppearance?.color,
+        );
+    }
+
+    _setCharacterMaterialTexture(material, texture) {
+        const materials = Array.isArray(material) ? material : [material];
+        for (const item of materials) {
+            if (!item) continue;
+            item.map = texture || null;
+            item.needsUpdate = true;
+        }
+    }
+
+    _applyTextureToAllCharacters(texture) {
+        this._setCharacterMaterialTexture(this.skinnedMesh?.material, texture);
+        this._applyActiveCharacterColor();
+        for (const entry of this.passiveCharacters?.values?.() || []) {
+            this._setCharacterMaterialTexture(entry.mesh?.material, texture);
+            this._applyMaterialCharacterColor(entry.mesh?.material, entry.color);
+        }
+        this.requestRender();
+    }
+
+    setActiveCharacterAppearance({ color, transform } = {}) {
+        const current = this.activeCharacterAppearance || {};
+        this.activeCharacterAppearance = {
+            color: this._normalizedCharacterColor(color ?? current.color),
+            transform: this._normalizedCharacterTransform(transform ?? current.transform),
+        };
+        this._applyActiveCharacterColor();
+        this._applyCharacterTransform(this.skinnedMesh, this.activeCharacterAppearance.transform);
+        this.updateIKEffectorPositions?.();
+        this.updateMarkers?.();
+        this.requestRender();
+    }
+
+    resetSceneCameraTarget() {
+        this.sceneCameraTarget = null;
+    }
+
+    _disposePassiveCharacter(entry) {
+        if (!entry) return;
+        entry.skeleton?.dispose?.();
+        if (entry.mesh?.parent) entry.mesh.parent.remove(entry.mesh);
+        entry.mesh?.geometry?.dispose?.();
+        const materials = Array.isArray(entry.mesh?.material)
+            ? entry.mesh.material
+            : [entry.mesh?.material];
+        for (const material of materials) material?.dispose?.();
+    }
+
+    removePassiveCharacter(id) {
+        const key = String(id || "");
+        const entry = this.passiveCharacters?.get(key);
+        if (!entry) return false;
+        this._disposePassiveCharacter(entry);
+        this.passiveCharacters.delete(key);
+        this.requestRender();
+        return true;
+    }
+
+    clearPassiveCharacters() {
+        if (!this.passiveCharacters) return;
+        for (const entry of this.passiveCharacters.values()) {
+            this._disposePassiveCharacter(entry);
+        }
+        this.passiveCharacters.clear();
+        this.requestRender();
+    }
+
+    _cloneActiveRigForPassiveCharacter(id) {
+        if (!this.THREE || !this.scene || !this.skinnedMesh || !this.skeleton) return null;
+        const THREE = this.THREE;
+        const cloneBySource = new Map();
+        const clonedBones = this.boneList.map(source => {
+            const bone = new THREE.Bone();
+            bone.name = source.name;
+            bone.position.copy(source.position);
+            bone.quaternion.copy(source.quaternion);
+            bone.scale.copy(source.scale);
+            bone.rotation.order = source.rotation.order;
+            bone.userData = { ...source.userData };
+            cloneBySource.set(source, bone);
+            return bone;
+        });
+
+        const roots = [];
+        for (const source of this.boneList) {
+            const cloned = cloneBySource.get(source);
+            const clonedParent = cloneBySource.get(source.parent);
+            if (clonedParent) clonedParent.add(cloned);
+            else roots.push(cloned);
+        }
+
+        const boneInverses = (this.skeleton.boneInverses || []).map(matrix => matrix.clone());
+        const skeleton = new THREE.Skeleton(clonedBones, boneInverses);
+        const geometry = this.skinnedMesh.geometry.clone();
+        const material = Array.isArray(this.skinnedMesh.material)
+            ? this.skinnedMesh.material.map(item => item.clone())
+            : this.skinnedMesh.material.clone();
+        const mesh = new THREE.SkinnedMesh(geometry, material);
+        mesh.name = `VNCCS Passive Character ${id}`;
+        mesh.userData.vnccsPassiveCharacterId = String(id);
+        roots.forEach(root => mesh.add(root));
+        mesh["bind"](skeleton, this.skinnedMesh.bindMatrix.clone());
+        mesh.bindMode = this.skinnedMesh.bindMode;
+        this.scene.add(mesh);
+
+        const initialPositions = new Map();
+        for (const source of this.boneList) {
+            // Clone the currently shaped rest offsets so per-character head,
+            // limb, and bone-length proportions survive passive animation.
+            const shapedRest = this.shapedBoneRestPositions?.[source.name];
+            const initialRest = this.initialBoneStates?.[source.name]?.position;
+            initialPositions.set(
+                source.name,
+                (shapedRest || initialRest || source.position).clone(),
+            );
+        }
+        return {
+            id: String(id),
+            mesh,
+            skeleton,
+            boneList: clonedBones,
+            bones: Object.fromEntries(clonedBones.map(bone => [bone.name, bone])),
+            initialPositions,
+            color: this._normalizedCharacterColor(this.activeCharacterAppearance?.color),
+        };
+    }
+
+    upsertPassiveCharacterFromActive(id, { pose = {}, color, transform } = {}) {
+        const key = String(id || "");
+        if (!key || !this.isInitialized()) return false;
+        this.removePassiveCharacter(key);
+        const entry = this._cloneActiveRigForPassiveCharacter(key);
+        if (!entry) return false;
+        this.passiveCharacters.set(key, entry);
+        this.setPassiveCharacterState(key, { pose, color, transform });
+        return true;
+    }
+
+    setPassiveCharacterPlacement(id, { transform, rotation }) {
+        const mesh = this.passiveCharacters?.get(String(id))?.mesh;
+        if (!mesh) return;
+        if (rotation) mesh.rotation.set(...rotation.map(value => value * Math.PI / 180));
+        if (transform) this._applyCharacterTransform(mesh, transform);
+        this.requestRender();
+    }
+
+    setPassiveCharacterState(id, { pose = {}, color, transform } = {}) {
+        const entry = this.passiveCharacters?.get(String(id || ""));
+        if (!entry) return false;
+
+        for (const bone of entry.boneList) {
+            bone.rotation.set(0, 0, 0);
+            const initial = entry.initialPositions.get(bone.name);
+            if (initial) bone.position.copy(initial);
+        }
+        for (const [name, rotation] of Object.entries(pose?.bones || {})) {
+            const bone = entry.bones[name];
+            if (!bone || !Array.isArray(rotation) || rotation.length < 3) continue;
+            bone.rotation.set(
+                (Number(rotation[0]) || 0) * Math.PI / 180,
+                (Number(rotation[1]) || 0) * Math.PI / 180,
+                (Number(rotation[2]) || 0) * Math.PI / 180,
+            );
+        }
+        for (const [name, position] of Object.entries(pose?.bonePositions || {})) {
+            const bone = entry.bones[name];
+            if (!bone || !Array.isArray(position) || position.length < 3) continue;
+            const values = position.slice(0, 3).map(Number);
+            if (values.every(Number.isFinite)) bone.position.set(values[0], values[1], values[2]);
+        }
+        for (const [chainKey, position] of Object.entries(pose?.hipBonePosition || {})) {
+            const definition = IK_CHAINS[chainKey];
+            const bone = definition?.effector ? entry.bones[definition.effector] : null;
+            if (bone && Array.isArray(position) && position.length >= 3) {
+                bone.position.set(Number(position[0]) || 0, Number(position[1]) || 0, Number(position[2]) || 0);
+            }
+        }
+        const rotation = Array.isArray(pose?.modelRotation) ? pose.modelRotation : [0, 0, 0];
+        entry.mesh.rotation.set(
+            (Number(rotation[0]) || 0) * Math.PI / 180,
+            (Number(rotation[1]) || 0) * Math.PI / 180,
+            (Number(rotation[2]) || 0) * Math.PI / 180,
+        );
+        this._applyCharacterTransform(entry.mesh, transform);
+        entry.color = this._normalizedCharacterColor(color ?? entry.color);
+        this._applyMaterialCharacterColor(entry.mesh.material, entry.color);
+        entry.skeleton.update();
+        entry.mesh.updateMatrixWorld(true);
+        this.requestRender();
+        return true;
+    }
+
+    setPassiveCharactersVisible(visible) {
+        for (const entry of this.passiveCharacters?.values?.() || []) {
+            entry.mesh.visible = visible !== false;
+        }
+        this.requestRender();
+    }
+
+
+    async prepareSkinForCapture() {
+        const material = this.skinnedMesh?.material;
+        // A TextureLoader placeholder has no image until the load completes.
+        if (!material?.map || material.map.image) return;
+        if (await this.cachedSkinTextureReady || this.skinnedMesh?.material !== material) return;
+        material.map = null;
+        material.color.setHex(0xaaaaaa);
+        material.needsUpdate = true;
+    }
+
+    setRenderStyle(style) {
+        const styles = { original: 0, clay: 1, lineart: 2 };
+        this.renderStyle = Object.hasOwn(styles, style) ? style : 'original';
+        this.renderStyleUniform.value = styles[this.renderStyle];
+        this.requestRender();
+        return this.renderStyle;
+    }
+
 
     setSkinMode(mode) {
         if (!this.options) return;
@@ -3579,6 +4687,9 @@ export class PoseViewerCore {
     }
 
     loadReferenceImage(url) {
+        const generation = this._referenceGeneration = (this._referenceGeneration || 0) + 1;
+        this._resolveReferenceTexture?.(false);
+        this._referenceTextureError = null;
         if (!this.initialized || !this.captureCamera) {
             this.pendingBackgroundUrl = url;
             return;
@@ -3596,6 +4707,7 @@ export class PoseViewerCore {
                 depthWrite: false
             });
             this.refPlane = new THREE.Mesh(geo, mat);
+            this.refPlane.visible = false;
             // Render first (background)
             this.refPlane.renderOrder = -1;
             // Attach to camera so it moves with it
@@ -3607,21 +4719,45 @@ export class PoseViewerCore {
         }
 
         // Load texture
+        this._referenceTextureReady = false;
+        let resolveReady;
+        this._referenceTexturePromise = new Promise(resolve => { resolveReady = resolve; });
+        this._resolveReferenceTexture = resolveReady;
         new THREE.TextureLoader().load(url, (tex) => {
+            if (generation !== this._referenceGeneration || !this.refPlane) {
+                tex.dispose();
+                resolveReady(false);
+                return;
+            }
             // Ensure sRGB for real colors
             if (THREE.SRGBColorSpace) tex.colorSpace = THREE.SRGBColorSpace;
             else if (THREE.sRGBEncoding) tex.encoding = THREE.sRGBEncoding;
 
             if (this.refPlane) {
+                this.refPlane.material.map?.dispose();
                 this.refPlane.material.map = tex;
                 this.refPlane.material.needsUpdate = true;
                 this.refPlane.visible = true;
                 this.requestRender();
             }
+            this._referenceTextureReady = true;
+            resolveReady(true);
+        }, undefined, () => {
+            if (generation === this._referenceGeneration && !this._disposed) {
+                this._referenceTextureReady = true;
+                this._referenceTextureError = "Failed to load background image. Replace or remove it before capturing.";
+            }
+            resolveReady(false);
         });
     }
 
     removeReferenceImage() {
+        this._referenceGeneration = (this._referenceGeneration || 0) + 1;
+        this._resolveReferenceTexture?.(false);
+        this._referenceTexturePromise = null;
+        this._referenceTextureReady = true;
+        this._referenceTextureError = null;
+        this.pendingBackgroundUrl = null;
         if (!this.refPlane) return;
         this.captureCamera.remove(this.refPlane);
         if (this.refPlane.geometry) this.refPlane.geometry.dispose();
@@ -3637,19 +4773,20 @@ export class PoseViewerCore {
         return this.refPlane !== null && this.refPlane !== undefined;
     }
 
-    updateCaptureCamera(width, height, zoom = 1.0, offsetX = 0, offsetY = 0, yawDeg = 0, pitchDeg = 0, distanceScale = 1.0) {
+    updateCaptureCamera(width, height, zoom = 1.0, offsetX = 0, offsetY = 0, yawDeg = 0, pitchDeg = 0) {
         if (!this.THREE || !this.captureCamera) return; // Not initialized yet
-        const distance = Math.max(0.1, Math.min(5, Number(distanceScale) || 1));
-        if (this._applySAMProjectionCaptureCamera(width, height, zoom, offsetX, offsetY, yawDeg, pitchDeg, distance)) return;
+        if (this._applySAMProjectionCaptureCamera(width, height, zoom, offsetX, offsetY, yawDeg, pitchDeg)) return;
 
-        const baseTarget = this.meshCenter || new this.THREE.Vector3(0, 10, 0);
+        const baseTarget = this.sceneCameraTarget || this.meshCenter || new this.THREE.Vector3(0, 10, 0);
         // Apply offset (in world units, scaled by zoom for intuitive control)
         const target = new this.THREE.Vector3(
             baseTarget.x - offsetX,
             baseTarget.y - offsetY,
             baseTarget.z
         );
-        const dist = 45 * distance;
+        const dist = this.captureLens.distance;
+        const view = this.captureLens.view;
+        const captureZoom = view ? zoom * view.zoom : zoom;
 
         // Positioning relative to offset target
         const yawRad = this.THREE.MathUtils.degToRad(Number(yawDeg) || 0);
@@ -3657,11 +4794,20 @@ export class PoseViewerCore {
         const cameraOffset = new this.THREE.Vector3(0, 0, dist);
         cameraOffset.applyEuler(new this.THREE.Euler(pitchRad, yawRad, 0, 'YXZ'));
         this.captureCamera.aspect = width / height;
-        this.captureCamera.fov = 30;
-        this.captureCamera.zoom = zoom;
+        this.captureCamera.fov = this.captureLens.fov_deg;
+        this.captureCamera.zoom = captureZoom;
         this.captureCamera.updateProjectionMatrix();
         this.captureCamera.position.copy(target).add(cameraOffset);
         this.captureCamera.lookAt(target);
+        if (view) {
+            // Aligned view: keep the copied pivot and rotation; Distance moves along the copied view ray.
+            target.set(view.target[0] - offsetX, view.target[1] - offsetY, view.target[2]);
+            const direction = new this.THREE.Vector3().fromArray(view.position)
+                .sub(new this.THREE.Vector3().fromArray(view.target))
+                .normalize();
+            this.captureCamera.position.copy(target).addScaledVector(direction, dist);
+            this.captureCamera.quaternion.fromArray(view.quaternion);
+        }
 
         // Update Reference Plane
         if (this.refPlane) {
@@ -3675,7 +4821,7 @@ export class PoseViewerCore {
             // So visible height = height / zoom.
 
             const vFOV = (this.captureCamera.fov * Math.PI) / 180;
-            const h = 2 * planeDist * Math.tan(vFOV / 2) / Math.max(0.1, zoom);
+            const h = 2 * planeDist * Math.tan(vFOV / 2) / Math.max(0.1, captureZoom);
             const w = h * this.captureCamera.aspect;
 
             this.refPlane.position.set(0, 0, -planeDist);
@@ -3683,18 +4829,17 @@ export class PoseViewerCore {
             this.refPlane.rotation.set(0, 0, 0); // Ensure it faces camera (camera looks down -Z, plane is XY)
         }
 
-        if (this.captureFrame && this.options.showCaptureFrame !== false) {
+        if (this.captureFrame) {
             const vFOV = (this.captureCamera.fov * Math.PI) / 180;
-            // Frame at target distance (dist = 45)
-            const h = 2 * dist * Math.tan(vFOV / 2) / Math.max(0.1, zoom);
+            // Frame at target distance
+            const h = 2 * dist * Math.tan(vFOV / 2) / Math.max(0.1, captureZoom);
             const w = h * this.captureCamera.aspect;
 
             this.captureFrame.position.copy(target);
             this.captureFrame.scale.set(w / 2, h / 2, 1);
-            this.captureFrame.lookAt(this.captureCamera.position);
+            if (view) this.captureFrame.quaternion.copy(this.captureCamera.quaternion);
+            else this.captureFrame.lookAt(this.captureCamera.position);
             this.captureFrame.visible = true;
-        } else if (this.captureFrame) {
-            this.captureFrame.visible = false;
         }
 
         if (this.captureHelper) {
@@ -3704,51 +4849,145 @@ export class PoseViewerCore {
         this.requestRender();
     }
 
-    snapToCaptureCamera(width, height, zoom = 1.0, offsetX = 0, offsetY = 0, yawDeg = 0, pitchDeg = 0, distanceScale = 1.0) {
-        this.updateCaptureCamera(width, height, zoom, offsetX, offsetY, yawDeg, pitchDeg, distanceScale);
+    snapToCaptureCamera(width, height, zoom = 1.0, offsetX = 0, offsetY = 0, yawDeg = 0, pitchDeg = 0) {
+        // Workflow controls can restore before the asynchronous viewer setup finishes.
+        if (!this.orbit || !this.camera || !this.captureCamera) return;
+        this.updateCaptureCamera(width, height, zoom, offsetX, offsetY, yawDeg, pitchDeg);
 
         // Disable damping for hard reset
         const prevDamping = this.orbit.enableDamping;
         this.orbit.enableDamping = false;
 
+        // Copy capture camera to viewport camera
+        // NOTE: do NOT copy fov/aspect — viewport camera keeps its own frustum
+        // so the capture frame appears as a box in 3D space, not filling the whole view.
+        // The editor lens scales with the capture lens instead, so the viewport shows
+        // the capture perspective and the frame keeps its default 30 degree size.
+        this.camera.position.copy(this.captureCamera.position);
+        this.camera.fov = this._editorFovForCaptureLens();
+        this.camera.zoom = this.captureCamera.zoom;
+        this.camera.updateProjectionMatrix();
+
         const target = this._samProjectionCameraFrame
             ? this._getSAMProjectionViewTarget(this.captureCamera)
             : (() => {
-                const baseTarget = this.meshCenter || new this.THREE.Vector3(0, 10, 0);
+                const baseTarget = this.captureLens.view
+                    ? new this.THREE.Vector3().fromArray(this.captureLens.view.target)
+                    : this.sceneCameraTarget || this.meshCenter || new this.THREE.Vector3(0, 10, 0);
                 return new this.THREE.Vector3(
                     baseTarget.x - offsetX,
                     baseTarget.y - offsetY,
                     baseTarget.z
                 );
             })();
-
-        if (this.options.matchViewportToCaptureCamera) {
-            this.camera.position.copy(this.captureCamera.position);
-            this.camera.quaternion.copy(this.captureCamera.quaternion);
-            this.camera.fov = this.captureCamera.fov;
-            this.camera.aspect = this.captureCamera.aspect;
-            this.camera.near = this.captureCamera.near;
-            this.camera.far = this.captureCamera.far;
-            this.camera.zoom = this.captureCamera.zoom;
-            this.camera.updateProjectionMatrix();
-            this.orbit.target.copy(target);
-            this.orbit.update();
-            this.orbit.enableDamping = prevDamping;
-            this.requestRender();
-            return;
-        }
-
-        // Copy capture camera to viewport camera
-        // NOTE: do NOT copy fov/aspect — viewport camera keeps its own frustum
-        // so the capture frame appears as a box in 3D space, not filling the whole view.
-        this.camera.position.copy(this.captureCamera.position);
-        this.camera.zoom = zoom;
-        this.camera.updateProjectionMatrix();
-
         this.orbit.target.copy(target);
         this.orbit.update();
+        this._snappedView = { position: this.camera.position.clone(), target: this.orbit.target.clone() };
+        this._viewLensDistance = this.captureLens.distance;
 
         this.orbit.enableDamping = prevDamping;
+    }
+
+    _editorFovForCaptureLens() {
+        const halfAngle = degrees => Math.tan(degrees * Math.PI / 360);
+        return Math.atan(halfAngle(this.captureCamera.fov) * halfAngle(POSE_STUDIO_EDITOR_FOV) / halfAngle(POSE_STUDIO_CAPTURE_FOV)) * 360 / Math.PI;
+    }
+
+    // Lens edits on a view the user moved: keep its direction and pivot and show the
+    // capture perspective there. Distance moves the view along its own line of sight
+    // by the same ratio as the lens distance, so its own dolly is kept.
+    applyCaptureLensToView() {
+        if (!this.orbit || !this.camera || !this.captureCamera || this._samProjectionCameraFrame) return;
+        const distance = this.captureLens.distance;
+        const previous = this._viewLensDistance || distance;
+        this._viewLensDistance = distance;
+        const offset = this.camera.position.clone().sub(this.orbit.target).multiplyScalar(distance / previous);
+        this.camera.position.copy(this.orbit.target).add(offset);
+        this.camera.fov = this._editorFovForCaptureLens();
+        this.camera.zoom = this.captureCamera.zoom;
+        this.camera.updateProjectionMatrix();
+        const prevDamping = this.orbit.enableDamping;
+        this.orbit.enableDamping = false;
+        this.orbit.update();
+        this.orbit.enableDamping = prevDamping;
+        this.requestRender();
+    }
+
+    // Undo and Redo restore the editor position and pivot from the pose snapshot. The
+    // snapshot has no editor lens, so it is rebuilt here from the restored capture lens.
+    restoreEditorLens() {
+        if (!this.camera || !this.captureCamera) return;
+        this.camera.fov = this._editorFovForCaptureLens();
+        this.camera.zoom = this.captureCamera.zoom;
+        this.camera.updateProjectionMatrix();
+        this._viewLensDistance = this.captureLens.distance;
+        // A view restored at the capture camera follows later lens edits again.
+        if (this.camera.position.distanceToSquared(this.captureCamera.position) < 1e-10) {
+            this._snappedView = { position: this.camera.position.clone(), target: this.orbit.target.clone() };
+        }
+        this.requestRender();
+    }
+
+    // True until the user orbits, pans or zooms the view away from the last snap.
+    isViewAtCaptureCamera() {
+        const snapped = this._snappedView;
+        if (!snapped || !this.camera || !this.orbit) return true;
+        return this.camera.position.distanceToSquared(snapped.position) < 1e-10
+            && this.orbit.target.distanceToSquared(snapped.target) < 1e-10;
+    }
+
+    // Yaw and Pitch of an aligned view, in the convention updateCaptureCamera() orbits with.
+    captureViewAngles(view) {
+        const direction = new this.THREE.Vector3().fromArray(view.position)
+            .sub(new this.THREE.Vector3().fromArray(view.target))
+            .normalize();
+        return {
+            yaw_deg: this.THREE.MathUtils.radToDeg(Math.atan2(direction.x, direction.z)),
+            pitch_deg: this.THREE.MathUtils.radToDeg(-Math.asin(Math.max(-1, Math.min(1, direction.y)))),
+        };
+    }
+
+    // Orbits an aligned view around its pivot to Yaw/Pitch; pivot, distance and zoom stay.
+    rotateCaptureView(view, yawDeg, pitchDeg) {
+        const THREE = this.THREE;
+        const target = new THREE.Vector3().fromArray(view.target);
+        const radius = new THREE.Vector3().fromArray(view.position).distanceTo(target);
+        const position = new THREE.Vector3(0, 0, radius)
+            .applyEuler(new THREE.Euler(THREE.MathUtils.degToRad(pitchDeg), THREE.MathUtils.degToRad(yawDeg), 0, 'YXZ'))
+            .add(target);
+        const rotation = new THREE.Matrix4().lookAt(position, target, new THREE.Vector3(0, 1, 0));
+        return { ...view, position: position.toArray(), quaternion: new THREE.Quaternion().setFromRotationMatrix(rotation).toArray() };
+    }
+
+    // Align Camera to View: fit the output aspect inside the unchanged editor view.
+    computeCaptureViewFromEditor(outputAspect = this.captureCamera?.aspect || 1) {
+        if (!this.THREE || !this.camera || !this.orbit) return null;
+        const camera = this.camera;
+        camera.updateMatrixWorld(true);
+        const forward = new this.THREE.Vector3(0, 0, -1).applyQuaternion(camera.quaternion);
+        // The pivot only decides where Distance moves the camera, so it is placed on
+        // the view ray inside the Distance range without changing the image.
+        const depth = this.orbit.target.clone().sub(camera.position).dot(forward);
+        const distance = normalizeCaptureLens({ distance: depth }).distance;
+        const target = camera.position.clone().addScaledVector(forward, distance);
+        // Fill the viewport's height, or its width when the output is wider.
+        // A FOV outside the lens range is carried by zoom.
+        const halfAngle = degrees => Math.tan(degrees * Math.PI / 360);
+        const frameScale = Math.min(1, camera.aspect / outputAspect);
+        const frameFov = Math.atan(halfAngle(camera.fov) * frameScale) * 360 / Math.PI;
+        const fov = Math.abs(frameFov - this.captureLens.fov_deg) < 1e-9
+            ? this.captureLens.fov_deg
+            : normalizeCaptureLens({ fov_deg: frameFov }).fov_deg;
+        return {
+            fov_deg: fov,
+            distance,
+            view: {
+                position: camera.position.toArray(),
+                target: target.toArray(),
+                quaternion: camera.quaternion.toArray(),
+                zoom: (camera.zoom || 1) * halfAngle(fov) / halfAngle(frameFov),
+            },
+        };
     }
 
     computeModelFitZoom(width = 1024, height = 1024, offsetX = 0, offsetY = 0, yawDeg = 0, pitchDeg = 0, margin = 0.08) {
@@ -3795,7 +5034,178 @@ export class PoseViewerCore {
         return Math.max(0.1, Math.min(7.0, Math.min(target / boundsW, target / boundsH)));
     }
 
-    computeSAM3DFrameCameraParams(data, width = 1024, height = 1024, meshData = null, forceFallback = false) {
+    getCharacterFrameCenter(offsetX = 0, offsetY = 0, offsetZ = 0) {
+        const mesh = this.skinnedMesh;
+        const camera = this.captureCamera;
+        const positions = mesh?.geometry?.attributes?.position;
+        if (!this.THREE || !positions || !camera) return null;
+        mesh.updateMatrixWorld(true);
+        this.skeleton?.update();
+        camera.updateMatrixWorld(true);
+        const point = new this.THREE.Vector3();
+        let minX = Infinity, maxX = -Infinity, minY = Infinity, maxY = -Infinity;
+        // MakeHuman also stores unrendered helper vertices; only drawn triangles define the visible center.
+        const indices = mesh.geometry.index;
+        const start = Math.max(0, mesh.geometry.drawRange.start);
+        const end = Math.min(indices?.count ?? positions.count, start + mesh.geometry.drawRange.count);
+        const visited = new Set();
+        for (let element = start; element < end; element++) {
+            const index = indices ? indices.getX(element) : element;
+            if (visited.has(index)) continue;
+            visited.add(index);
+            point.fromBufferAttribute(positions, index);
+            if (typeof mesh.applyBoneTransform === "function") mesh.applyBoneTransform(index, point);
+            point.applyMatrix4(mesh.matrixWorld);
+            point.x += offsetX;
+            point.y += offsetY;
+            point.z += offsetZ;
+            point.project(camera);
+            if (!Number.isFinite(point.x) || !Number.isFinite(point.y) || point.z >= 1) continue;
+            minX = Math.min(minX, point.x); maxX = Math.max(maxX, point.x);
+            minY = Math.min(minY, point.y); maxY = Math.max(maxY, point.y);
+        }
+        return Number.isFinite(minX) ? { x: (minX + maxX) / 2, y: (minY + maxY) / 2, height: maxY - minY } : null;
+    }
+
+    characterTranslationForFramePoint(x, y) {
+        // Solve against the projected geometry, including its current age, pose and scale.
+        if (!this.THREE || !this.captureCamera || !this.skinnedMesh) return null;
+        this.captureCamera.updateMatrixWorld(true);
+        const right = new this.THREE.Vector3().setFromMatrixColumn(this.captureCamera.matrixWorld, 0);
+        const up = new this.THREE.Vector3().setFromMatrixColumn(this.captureCamera.matrixWorld, 1);
+        const measure = (x, y) => this.getCharacterFrameCenter(
+            right.x * x + up.x * y, right.y * x + up.y * y, right.z * x + up.z * y,
+        );
+        let dx = 0, dy = 0;
+        const epsilon = 0.01;
+        for (let iteration = 0; iteration < 5; iteration++) {
+            const center = measure(dx, dy);
+            if (!center) return null;
+            const ex = x - center.x, ey = y - center.y;
+            if (Math.max(Math.abs(ex), Math.abs(ey)) < 1e-9) break;
+            const px = measure(dx + epsilon, dy);
+            const py = measure(dx, dy + epsilon);
+            if (!px || !py) return null;
+            const a = (px.x - center.x) / epsilon, b = (py.x - center.x) / epsilon;
+            const c = (px.y - center.y) / epsilon, d = (py.y - center.y) / epsilon;
+            const determinant = a * d - b * c;
+            if (Math.abs(determinant) < 1e-9) return null;
+            dx += (ex * d - ey * b) / determinant;
+            dy += (ey * a - ex * c) / determinant;
+        }
+        return {
+            x: this.skinnedMesh.position.x + right.x * dx + up.x * dy,
+            y: this.skinnedMesh.position.y + right.y * dx + up.y * dy,
+            z: this.skinnedMesh.position.z + right.z * dx + up.z * dy,
+        };
+    }
+
+    computeModelFitFraming(width = 1024, height = 1024, yawDeg = 0, pitchDeg = 0, margin = 0.08) {
+        if (!this.THREE || !this.skinnedMesh || !this.captureCamera) return null;
+
+        this.skinnedMesh.updateMatrixWorld(true);
+        if (this.skeleton) this.skeleton.update();
+
+        const geometry = this.skinnedMesh.geometry;
+        const position = geometry?.attributes?.position;
+        if (!position) return null;
+
+        const point = new this.THREE.Vector3();
+        const step = Math.max(1, Math.ceil(position.count / 8000));
+        const projectedBounds = (zoom, offsetX, offsetY) => {
+            this.updateCaptureCamera(width, height, zoom, offsetX, offsetY, yawDeg, pitchDeg);
+            this.captureCamera.updateMatrixWorld(true);
+            this.captureCamera.updateProjectionMatrix();
+
+            const xs = [];
+            const ys = [];
+            for (let index = 0; index < position.count; index += step) {
+                point.fromBufferAttribute(position, index);
+                if (typeof this.skinnedMesh.applyBoneTransform === 'function') {
+                    this.skinnedMesh.applyBoneTransform(index, point);
+                }
+                point.applyMatrix4(this.skinnedMesh.matrixWorld).project(this.captureCamera);
+                if (!Number.isFinite(point.x) || !Number.isFinite(point.y) || !Number.isFinite(point.z)) continue;
+                xs.push(point.x);
+                ys.push(point.y);
+            }
+            if (xs.length < 16 || ys.length < 16) return null;
+            xs.sort((a, b) => a - b);
+            ys.sort((a, b) => a - b);
+            const pick = (values, q) => values[
+                Math.max(0, Math.min(values.length - 1, Math.floor((values.length - 1) * q)))
+            ];
+            const minX = pick(xs, 0.01);
+            const maxX = pick(xs, 0.99);
+            const minY = pick(ys, 0.01);
+            const maxY = pick(ys, 0.99);
+            return {
+                minX,
+                maxX,
+                minY,
+                maxY,
+                width: Math.max(1e-5, maxX - minX),
+                height: Math.max(1e-5, maxY - minY),
+                centerX: (minX + maxX) * 0.5,
+                centerY: (minY + maxY) * 0.5,
+            };
+        };
+
+        const baseBounds = projectedBounds(1, 0, 0);
+        if (!baseBounds) return null;
+        const target = Math.max(0.2, Math.min(0.98, 1 - Math.max(0, margin) * 2)) * 2;
+        const zoom = Math.max(
+            0.1,
+            Math.min(7.0, Math.min(target / baseBounds.width, target / baseBounds.height)),
+        );
+
+        const centeredBounds = projectedBounds(zoom, 0, 0);
+        if (!centeredBounds) return null;
+
+        // Camera offsets are world-space X/Y translations. With yaw and pitch
+        // enabled they are not identical to screen axes, so measure their
+        // projected effect and solve the small 2x2 system. This keeps every
+        // deformed pose centred instead of reusing the active pose's framing.
+        const fov = this.THREE.MathUtils.degToRad(this.captureCamera.fov || 30);
+        const visibleHeight = 2 * this.captureLens.distance * Math.tan(fov * 0.5) / zoom;
+        const epsilon = Math.max(0.001, visibleHeight * 0.01);
+        const xProbe = projectedBounds(zoom, epsilon, 0);
+        const yProbe = projectedBounds(zoom, 0, epsilon);
+        if (!xProbe || !yProbe) {
+            return { zoom, offsetX: 0, offsetY: 0 };
+        }
+
+        const j00 = (xProbe.centerX - centeredBounds.centerX) / epsilon;
+        const j10 = (xProbe.centerY - centeredBounds.centerY) / epsilon;
+        const j01 = (yProbe.centerX - centeredBounds.centerX) / epsilon;
+        const j11 = (yProbe.centerY - centeredBounds.centerY) / epsilon;
+        const determinant = j00 * j11 - j01 * j10;
+        if (!Number.isFinite(determinant) || Math.abs(determinant) < 1e-8) {
+            return { zoom, offsetX: 0, offsetY: 0 };
+        }
+
+        const offsetX = (
+            -centeredBounds.centerX * j11 + centeredBounds.centerY * j01
+        ) / determinant;
+        const offsetY = (
+            -j00 * centeredBounds.centerY + j10 * centeredBounds.centerX
+        ) / determinant;
+        const maxOffset = visibleHeight * 4;
+        return {
+            zoom,
+            offsetX: Math.max(-maxOffset, Math.min(maxOffset, offsetX)),
+            offsetY: Math.max(-maxOffset, Math.min(maxOffset, offsetY)),
+        };
+    }
+
+    computeSAM3DFrameCameraParams(
+        data,
+        width = 1024,
+        height = 1024,
+        meshData = null,
+        forceFallback = false,
+        standardTargetFrame = null,
+    ) {
         if (!this.THREE || !this.skinnedMesh || !this.captureCamera) return null;
 
         const frame = meshData?.render_frame || null;
@@ -3824,6 +5234,21 @@ export class PoseViewerCore {
         const sourceCamera = flattenNumbers(frame?.camera || data?.camera).slice(0, 3);
         const focalRaw = flattenNumbers(frame?.focal_length ?? data?.focal_length)[0] ?? Number(data?.focal_length);
         const sourceFocal = Number.isFinite(focalRaw) && focalRaw > 0 ? focalRaw : Math.max(imageW, imageH) * 1.2;
+        const projectSAMMeshPoint = (point) => {
+            if (!Array.isArray(point) || point.length < 3 || sourceCamera.length < 3) return null;
+            const x = Number(point[0]) + sourceCamera[0];
+            const y = -Number(point[1]) + sourceCamera[1];
+            const z = -Number(point[2]) + sourceCamera[2];
+            if (![x, y, z].every(Number.isFinite) || z <= 1e-5) return null;
+            const px = x * sourceFocal / z + imageW * 0.5;
+            const py = y * sourceFocal / z + imageH * 0.5;
+            return {
+                px,
+                py,
+                ndcX: (px / imageW - 0.5) * 2,
+                ndcY: (0.5 - py / imageH) * 2,
+            };
+        };
         const sourceFrame = this._samMeshOverlaySourceFrame;
         const samProjectionFrame = (() => {
             if (!sourceFrame?.pelvisWorld || !Array.isArray(sourceFrame?.pelvisSource)) return null;
@@ -3844,8 +5269,11 @@ export class PoseViewerCore {
                 },
             };
         })();
-        // Compute equivalent yaw/pitch angles from SAM camera position so the caller can
-        // apply inverse rotation to the model (used when samApplyCamera=false).
+        if (meshData?.native_projection && samProjectionFrame && !forceFallback) {
+            return { sam_projection: samProjectionFrame, yaw_deg: 0, pitch_deg: 0 };
+        }
+        // Compute equivalent yaw/pitch angles for the legacy fallback used by SAM payloads
+        // that do not contain a render projection.
         const samCameraAngles = (() => {
             if (!samProjectionFrame) return { yaw_deg: 0, pitch_deg: 0 };
             const tgt = this.meshCenter || new this.THREE.Vector3(0, 10, 0);
@@ -3859,18 +5287,6 @@ export class PoseViewerCore {
             return { yaw_deg: yaw, pitch_deg: pitch };
         })();
 
-        // NOTE: forceFallback=true skips the SAM projection path and forces bbox-based zoom/offset
-        // computation. Used when the user has disabled the SAM camera override (samApplyCamera=false).
-        if (samProjectionFrame && !forceFallback) {
-            return {
-                zoom: 1.0,
-                offset_x: 0,
-                offset_y: 0,
-                yaw_deg: 0,
-                pitch_deg: 0,
-                sam_projection: samProjectionFrame,
-            };
-        }
         const projectSourcePoint = (point) => {
             if (!Array.isArray(point) || point.length < 3 || sourceCamera.length < 3) return null;
             const x = Number(point[0]);
@@ -3889,6 +5305,33 @@ export class PoseViewerCore {
 
         let hasRenderFrameBounds = false;
         const projectedSourceBounds = (() => {
+            // Read the exact postprocessed SAM mesh without modifying it.
+            if (Array.isArray(meshData?.vertices) && meshData.vertices.length >= 16) {
+                let count = 0;
+                let minX = Infinity;
+                let minY = Infinity;
+                let maxX = -Infinity;
+                let maxY = -Infinity;
+                for (const vertex of meshData.vertices) {
+                    const point = projectSAMMeshPoint(vertex);
+                    if (!point) continue;
+                    count += 1;
+                    minX = Math.min(minX, point.px);
+                    minY = Math.min(minY, point.py);
+                    maxX = Math.max(maxX, point.px);
+                    maxY = Math.max(maxY, point.py);
+                }
+                if (count >= 16) {
+                    hasRenderFrameBounds = true;
+                    return {
+                        x1: minX,
+                        y1: minY,
+                        x2: maxX,
+                        y2: maxY,
+                    };
+                }
+            }
+
             const frameBounds = frame?.projected_bounds;
             if (frameBounds) {
                 const fx1 = Number(frameBounds.x1);
@@ -3937,12 +5380,11 @@ export class PoseViewerCore {
             if (xs.length < 2 || ys.length < 2) return null;
             xs.sort((a, b) => a - b);
             ys.sort((a, b) => a - b);
-            const pick = (values, q) => values[Math.max(0, Math.min(values.length - 1, Math.floor((values.length - 1) * q)))];
             return {
-                x1: pick(xs, 0.01),
-                y1: pick(ys, 0.01),
-                x2: pick(xs, 0.99),
-                y2: pick(ys, 0.99),
+                x1: xs[0],
+                y1: ys[0],
+                x2: xs[xs.length - 1],
+                y2: ys[ys.length - 1],
             };
         })();
         let x1;
@@ -3976,13 +5418,20 @@ export class PoseViewerCore {
         const desiredCenterX = ((x1 + x2) * 0.5 / imageW - 0.5) * 2;
         const desiredCenterY = (0.5 - (y1 + y2) * 0.5 / imageH) * 2;
         const sourceShoulderFrame = (() => {
-            if (hasRenderFrameBounds) return null;
             if (typeof this._buildSAM3DNamedPoints !== 'function') return null;
             const named = this._buildSAM3DNamedPoints(data);
-            const projected = [
-                projectSourcePoint(named.raw_left_shoulder || named.canonical_left_shoulder),
-                projectSourcePoint(named.raw_right_shoulder || named.canonical_right_shoulder),
-            ].filter(Boolean);
+            const fittedCoordinates = Array.isArray(data?.joint_coords);
+            const projectShoulder = (side) => {
+                if (fittedCoordinates) {
+                    const fitted = named[`${side}_shoulder`];
+                    const projected = projectSAMMeshPoint(fitted);
+                    if (projected) return projected;
+                }
+                return projectSourcePoint(
+                    named[`raw_${side}_shoulder`] || named[`canonical_${side}_shoulder`],
+                );
+            };
+            const projected = [projectShoulder('left'), projectShoulder('right')].filter(Boolean);
             if (!projected.length) return null;
             const py = projected.reduce((sum, point) => sum + point.py, 0) / projected.length;
             const ndcY = projected.reduce((sum, point) => sum + point.ndcY, 0) / projected.length;
@@ -4007,6 +5456,7 @@ export class PoseViewerCore {
 
             const xs = [];
             const ys = [];
+            const depths = [];
 
             const collectMesh = (mesh) => {
                 const geometry = mesh?.geometry;
@@ -4015,34 +5465,34 @@ export class PoseViewerCore {
 
                 mesh.updateMatrixWorld(true);
                 const point = new this.THREE.Vector3();
-                const step = Math.max(1, Math.ceil(position.count / 8000));
-                for (let index = 0; index < position.count; index += step) {
+                const cameraPoint = new this.THREE.Vector3();
+                for (let index = 0; index < position.count; index++) {
                     point.fromBufferAttribute(position, index);
                     if (typeof mesh.applyBoneTransform === 'function') {
                         mesh.applyBoneTransform(index, point);
                     }
-                    point.applyMatrix4(mesh.matrixWorld).project(camera);
+                    point.applyMatrix4(mesh.matrixWorld);
+                    cameraPoint.copy(point).applyMatrix4(camera.matrixWorldInverse);
+                    if (!Number.isFinite(cameraPoint.z) || cameraPoint.z >= -1e-5) continue;
+                    depths.push(-cameraPoint.z);
+                    point.project(camera);
                     if (!Number.isFinite(point.x) || !Number.isFinite(point.y) || !Number.isFinite(point.z)) continue;
                     xs.push(point.x);
                     ys.push(point.y);
                 }
             };
 
-            if (this._samMeshOverlayGroup) {
-                this._samMeshOverlayGroup.traverse((object) => {
-                    if (object?.isMesh) collectMesh(object);
-                });
-            }
-            if (xs.length < 16 && this.skinnedMesh) {
-                collectMesh(this.skinnedMesh);
-            }
+            // Capture/export contains the mannequin, not the debug SAM overlay.
+            // Always frame the geometry that will actually be rendered.
+            if (this.skinnedMesh) collectMesh(this.skinnedMesh);
 
-            if (xs.length < 16 || ys.length < 16) return null;
+            if (xs.length < 16 || ys.length < 16 || depths.length < 16) return null;
             xs.sort((a, b) => a - b);
             ys.sort((a, b) => a - b);
+            depths.sort((a, b) => a - b);
             const pick = (values, q) => values[Math.max(0, Math.min(values.length - 1, Math.floor((values.length - 1) * q)))];
-            const min = new this.THREE.Vector2(pick(xs, 0.01), pick(ys, 0.01));
-            const max = new this.THREE.Vector2(pick(xs, 0.99), pick(ys, 0.99));
+            const min = new this.THREE.Vector2(xs[0], ys[0]);
+            const max = new this.THREE.Vector2(xs[xs.length - 1], ys[ys.length - 1]);
             if (!Number.isFinite(min.x) || !Number.isFinite(max.x)) return null;
             return {
                 min,
@@ -4051,6 +5501,7 @@ export class PoseViewerCore {
                 height: Math.max(1e-5, max.y - min.y),
                 centerX: (min.x + max.x) * 0.5,
                 centerY: (min.y + max.y) * 0.5,
+                depth: pick(depths, 0.5),
             };
         };
         const projectedBoneCenterY = (camera, boneNames) => {
@@ -4069,8 +5520,110 @@ export class PoseViewerCore {
             return values.reduce((sum, value) => sum + value, 0) / values.length;
         };
 
+        // Preserve SAM's camera direction, then match the complete mannequin to
+        // the source person's exact head-to-sole interval. Horizontal body width
+        // must not reduce character height.
+        if (samProjectionFrame && !forceFallback) {
+            const projectionCamera = new this.THREE.PerspectiveCamera(
+                samProjectionFrame.fov,
+                (Number(width) || 1024) / Math.max(1, Number(height) || 1024),
+                this.captureCamera.near,
+                this.captureCamera.far,
+            );
+            projectionCamera.zoom = 1.0;
+            projectionCamera.up.set(0, 1, 0);
+            projectionCamera.position.set(
+                Number(samProjectionFrame.cameraPosition.x) || 0,
+                Number(samProjectionFrame.cameraPosition.y) || 0,
+                Number(samProjectionFrame.cameraPosition.z) || 0,
+            );
+            projectionCamera.lookAt(new this.THREE.Vector3(
+                projectionCamera.position.x,
+                projectionCamera.position.y,
+                projectionCamera.position.z - 1,
+            ));
+            projectionCamera.updateMatrixWorld(true);
+            projectionCamera.updateProjectionMatrix();
+
+            const modelBounds = projectedBounds(projectionCamera);
+            const modelShoulderY = projectedBoneCenterY(
+                projectionCamera,
+                ['upperarm_l', 'upperarm_r'],
+            );
+            const visibleModelFrame = clipSAMProjectionFrameToViewport(
+                modelBounds,
+                modelShoulderY,
+            );
+            // Keep the source crop in diagnostics, but match the ordinary
+            // camera to the visible SAM-rendered mannequin. The recovered SAM
+            // camera follows the character world transform, so this projected
+            // frame is stable across saved zoom/pan values. Using the source
+            // body bounds here made the ordinary mannequin visibly smaller
+            // whenever its head/limb extents differed from the SAM body mesh.
+            const visibleSourceFrame = clipSAMProjectionFrameToViewport({
+                width: desiredW * 2,
+                height: desiredH * 2,
+                centerX: desiredCenterX,
+                centerY: desiredCenterY,
+                depth: 1,
+            }, sourceShoulderFrame?.ndcY) || visibleModelFrame;
+            const fit = computeSAMProjectionFrameFit({
+                modelBounds,
+                desiredBounds: {
+                    width: desiredW * 2,
+                    height: desiredH * 2,
+                    centerX: desiredCenterX,
+                    centerY: desiredCenterY,
+                },
+                fov: projectionCamera.fov,
+                aspect: projectionCamera.aspect,
+                modelShoulderY,
+                desiredShoulderY: sourceShoulderFrame?.ndcY,
+                desiredBottomY: desiredCenterY - desiredH,
+            });
+            return {
+                zoom: fit?.zoom ?? 0.96,
+                offset_x: fit?.offset_x ?? 0,
+                offset_y: fit?.offset_y ?? 0,
+                yaw_deg: 0,
+                pitch_deg: 0,
+                sam_projection: samProjectionFrame,
+                // Standard-camera matching must reproduce the crop visible in
+                // the source viewport. Geometry outside the image is not a
+                // reason to zoom out and reveal the complete body.
+                sam_standard_target: visibleModelFrame,
+                sam_fit_debug: {
+                    mode: 'sam_projection',
+                    image_size: { width: imageW, height: imageH },
+                    camera: {
+                        fov: projectionCamera.fov,
+                        position: {
+                            x: projectionCamera.position.x,
+                            y: projectionCamera.position.y,
+                            z: projectionCamera.position.z,
+                        },
+                    },
+                    source_frame_pixels: { x1, y1, x2, y2 },
+                    visible_source_frame: visibleSourceFrame,
+                    projected_model_bounds: modelBounds ? {
+                        min_x: modelBounds.min.x,
+                        min_y: modelBounds.min.y,
+                        max_x: modelBounds.max.x,
+                        max_y: modelBounds.max.y,
+                        width: modelBounds.width,
+                        height: modelBounds.height,
+                        center_x: modelBounds.centerX,
+                        center_y: modelBounds.centerY,
+                    } : null,
+                    visible_model_frame: visibleModelFrame,
+                    shoulder_y: Number.isFinite(modelShoulderY) ? modelShoulderY : null,
+                    discarded_projection_fit: fit,
+                },
+            };
+        }
+
         const baseTarget = this.meshCenter || new this.THREE.Vector3(0, 10, 0);
-        const dist = 45;
+        const dist = this.captureLens.distance;
         const aspect = (Number(width) || 1024) / Math.max(1, Number(height) || 1024);
         const vFOV = (this.captureCamera.fov * Math.PI) / 180;
         const visibleHAtZoom1 = 2 * dist * Math.tan(vFOV / 2);
@@ -4079,6 +5632,91 @@ export class PoseViewerCore {
         this.updateCaptureCamera(width, height, 1.0, 0, 0);
         const baseBounds = projectedBounds(this.captureCamera);
         if (baseBounds) {
+            if (forceFallback) {
+                const modelShoulderY = projectedBoneCenterY(
+                    this.captureCamera,
+                    ['upperarm_l', 'upperarm_r'],
+                );
+                const visibleBaseFrame = clipSAMProjectionFrameToViewport(
+                    baseBounds,
+                    modelShoulderY,
+                );
+                const targetBounds = standardTargetFrame?.bounds;
+                const targetValues = [
+                    targetBounds?.width,
+                    targetBounds?.height,
+                    targetBounds?.centerX,
+                    targetBounds?.centerY,
+                ].map(Number);
+                const hasProjectionTarget = targetValues.every(Number.isFinite)
+                    && targetValues[0] > 1e-5
+                    && targetValues[1] > 1e-5;
+                const desiredBounds = hasProjectionTarget ? {
+                    width: targetValues[0],
+                    height: targetValues[1],
+                    centerX: targetValues[2],
+                    centerY: targetValues[3],
+                } : {
+                    width: desiredW * 2,
+                    height: desiredH * 2,
+                    centerX: desiredCenterX,
+                    centerY: desiredCenterY,
+                };
+                const fit = computeSAMProjectionFrameFit({
+                    modelBounds: visibleBaseFrame?.bounds || baseBounds,
+                    desiredBounds,
+                    fov: this.captureCamera.fov,
+                    aspect: this.captureCamera.aspect,
+                    // When matching the same mannequin between SAM and the
+                    // ordinary camera, its complete visible bbox is the scale
+                    // contract. Shoulder anchoring intentionally ignores the
+                    // head/top extent and was the remaining under-zoom cause.
+                    modelShoulderY: hasProjectionTarget
+                        ? null
+                        : visibleBaseFrame?.shoulder_y ?? modelShoulderY,
+                    desiredShoulderY: hasProjectionTarget
+                        ? null
+                        : sourceShoulderFrame?.ndcY,
+                    desiredBottomY: hasProjectionTarget
+                        ? null
+                        : desiredCenterY - desiredH,
+                });
+                if (fit) {
+                    this.updateCaptureCamera(width, height, fit.zoom, fit.offset_x, fit.offset_y);
+                    return {
+                        ...fit,
+                        ...samCameraAngles,
+                        sam_fit_debug: {
+                            mode: 'standard_camera',
+                            image_size: { width: imageW, height: imageH },
+                            camera: {
+                                fov: this.captureCamera.fov,
+                                aspect: this.captureCamera.aspect,
+                            },
+                            used_projection_target: hasProjectionTarget,
+                            alignment_mode: hasProjectionTarget
+                                ? 'visible_model_bounds'
+                                : 'source_shoulder_to_bottom',
+                            requested_target_frame: standardTargetFrame,
+                            desired_bounds: desiredBounds,
+                            raw_model_bounds: {
+                                min_x: baseBounds.min.x,
+                                min_y: baseBounds.min.y,
+                                max_x: baseBounds.max.x,
+                                max_y: baseBounds.max.y,
+                                width: baseBounds.width,
+                                height: baseBounds.height,
+                                center_x: baseBounds.centerX,
+                                center_y: baseBounds.centerY,
+                            },
+                            visible_model_frame: visibleBaseFrame,
+                            model_shoulder_y: Number.isFinite(modelShoulderY) ? modelShoulderY : null,
+                            result: { ...fit },
+                        },
+                    };
+                }
+            }
+
             const desiredNdcW = desiredW * 2;
             const desiredNdcH = desiredH * 2;
             const zoomForW = desiredNdcW / baseBounds.width;
@@ -4130,15 +5768,113 @@ export class PoseViewerCore {
         };
     }
 
-    capture(width, height, zoom, bgColor, offsetX = 0, offsetY = 0, yawDeg = 0, pitchDeg = 0, distanceScale = 1.0) {
+    fitSAM3DToStandardCamera(
+        data,
+        width = 1024,
+        height = 1024,
+        meshData = null,
+        standardTargetFrame = null,
+    ) {
+        const angleParams = this.computeSAM3DFrameCameraParams(
+            data,
+            width,
+            height,
+            meshData,
+            true,
+            standardTargetFrame,
+        );
+        if (!angleParams) return null;
+
+        const yaw = Number(angleParams.yaw_deg) || 0;
+        const pitch = Number(angleParams.pitch_deg) || 0;
+        if (Math.abs(yaw) > 0.5 || Math.abs(pitch) > 0.5) {
+            const currentRotation = this.getPose?.()?.modelRotation || [0, 0, 0];
+            this.setModelRotation(
+                (Number(currentRotation[0]) || 0) - pitch,
+                (Number(currentRotation[1]) || 0) - yaw,
+                Number(currentRotation[2]) || 0,
+            );
+        }
+
+        // Rotation changes the projected head/sole positions, especially for
+        // high- and low-angle images. Measure again only after it is applied.
+        return this.computeSAM3DFrameCameraParams(
+            data,
+            width,
+            height,
+            meshData,
+            true,
+            standardTargetFrame,
+        );
+    }
+
+    beginCaptureBatch(width, height) {
+        if (!this.initialized || !this.renderer || !this.THREE) return false;
+        const targetWidth = Math.max(1, Math.round(Number(width) || 1));
+        const targetHeight = Math.max(1, Math.round(Number(height) || 1));
+        if (this._captureBatch) {
+            if (this._captureBatch.width !== targetWidth || this._captureBatch.height !== targetHeight) {
+                this.renderer.setSize(targetWidth, targetHeight, false);
+                this._captureBatch.width = targetWidth;
+                this._captureBatch.height = targetHeight;
+            }
+            return false;
+        }
+
+        const originalSize = new this.THREE.Vector2();
+        this.renderer.getSize(originalSize);
+        this._captureBatch = {
+            width: targetWidth,
+            height: targetHeight,
+            originalWidth: originalSize.x,
+            originalHeight: originalSize.y,
+            originalPixelRatio: this.renderer.getPixelRatio(),
+        };
+        this.renderer.setPixelRatio(1);
+        this.renderer.setSize(targetWidth, targetHeight, false);
+        return true;
+    }
+
+    endCaptureBatch() {
+        const batch = this._captureBatch;
+        if (!batch || !this.renderer) return;
+        this._captureBatch = null;
+        this.renderer.setPixelRatio(batch.originalPixelRatio);
+        this.renderer.setSize(batch.originalWidth, batch.originalHeight, false);
+        if (this.initialized && this.scene && this.camera) {
+            // Restoring the drawing-buffer size clears it just like a viewport
+            // resize. Repaint synchronously to avoid a visible flash after capture.
+            this.renderer.render(this.scene, this.camera);
+            this._needsRender = false;
+        }
+    }
+
+    renderInteractionOverlay() {
+        if (!this.initialized || !this.renderer) return;
+        const hidden = [this.skinnedMesh, this.gridHelper, this.captureFrame, this.refPlane,
+            ...Array.from(this.passiveCharacters?.values?.() || [], entry => entry.mesh)];
+        const visibility = hidden.map(item => item?.visible);
+        const background = this.scene.background;
+        try {
+            hidden.forEach(item => { if (item) item.visible = false; });
+            this.scene.background = null;
+            this.renderer.render(this.scene, this.camera);
+        } finally {
+            hidden.forEach((item, index) => { if (item) item.visible = visibility[index]; });
+            this.scene.background = background;
+        }
+    }
+
+    capture(width, height, zoom, bgColor, offsetX = 0, offsetY = 0, yawDeg = 0, pitchDeg = 0, options = {}) {
         if (!this.initialized) return null;
 
         // Ensure camera is setup
-        this.updateCaptureCamera(width, height, zoom, offsetX, offsetY, yawDeg, pitchDeg, distanceScale);
+        if (!options.viewport) this.updateCaptureCamera(width, height, zoom, offsetX, offsetY, yawDeg, pitchDeg);
 
         // Hide UI elements
         const markersVisible = this.jointMarkers[0]?.visible ?? true;
         const transformVisible = this.transform ? this.transform.visible : true;
+        const helperVisibility = [this.skeletonHelper, this.gridHelper, this.captureFrame, this.refPlane].map(item => item?.visible);
 
         // Hide Helpers
         const importedFigureVisibility = {
@@ -4183,43 +5919,44 @@ export class PoseViewerCore {
 
         // Background Override
         const oldBg = this.scene.background;
-        if (bgColor && Array.isArray(bgColor) && bgColor.length === 3) {
+        if (options.transparent) this.scene.background = null;
+        if (options.hideReference && this.refPlane) this.refPlane.visible = false;
+        if (!options.transparent && bgColor && Array.isArray(bgColor) && bgColor.length === 3) {
             this.scene.background = new this.THREE.Color(
                 bgColor[0] / 255, bgColor[1] / 255, bgColor[2] / 255
             );
         }
 
         let dataURL = null;
-        const oldPixelRatio = this.renderer.getPixelRatio();
+        const ownsCaptureBatch = !this._captureBatch;
 
         try {
-            // Resize renderer to output size
-            const originalSize = new this.THREE.Vector2();
-            this.renderer.getSize(originalSize);
-
-            this.renderer.setPixelRatio(1); // Force 1:1 pixel ratio for capture
-            this.renderer.setSize(width, height, false); // false = don't update style to avoid layout thrashing
-
+            this.beginCaptureBatch(width, height);
             // Render with Fixed Camera
-            this.renderer.render(this.scene, this.captureCamera);
-            dataURL = this.canvas.toDataURL("image/png");
-
-            // Restore renderer
-            this.renderer.setPixelRatio(oldPixelRatio);
-            this.renderer.setSize(originalSize.x, originalSize.y, false);
-
+            const camera = options.viewport ? this.camera : this.captureCamera;
+            this.renderer.render(this.scene, camera);
+            if (options.targetCanvas) {
+                const target = options.targetCanvas;
+                if (target.width !== width) target.width = width;
+                if (target.height !== height) target.height = height;
+                const ctx = target.getContext("2d");
+                ctx.clearRect(0, 0, width, height);
+                ctx.drawImage(this.canvas, 0, 0, width, height);
+                dataURL = target;
+            } else {
+                dataURL = this.canvas.toDataURL("image/png");
+            }
         } catch (e) {
             console.error("Capture failed:", e);
         } finally {
             // Restore state
-            if (this.renderer.getPixelRatio() !== oldPixelRatio) this.renderer.setPixelRatio(oldPixelRatio);
             this.scene.background = oldBg;
 
             this.jointMarkers.forEach(m => m.visible = markersVisible && this._shouldMarkerBeVisible(m));
             if (this.transform) this.transform.visible = transformVisible;
-            if (this.skeletonHelper) this.skeletonHelper.visible = true;
-            if (this.gridHelper) this.gridHelper.visible = true;
-            if (this.captureFrame) this.captureFrame.visible = this.options.showCaptureFrame !== false;
+            [this.skeletonHelper, this.gridHelper, this.captureFrame, this.refPlane].forEach((item, index) => {
+                if (item) item.visible = helperVisibility[index];
+            });
             if (this._kpFigureGroup) this._kpFigureGroup.visible = importedFigureVisibility.kp ?? this.importedFigureVisible;
             if (this._rtmwFigureGroup) this._rtmwFigureGroup.visible = importedFigureVisibility.rtmw ?? this.importedFigureVisible;
             if (this._hmr2FigureGroup) this._hmr2FigureGroup.visible = importedFigureVisibility.hmr2 ?? this.importedFigureVisible;
@@ -4240,9 +5977,7 @@ export class PoseViewerCore {
                     pole.visible = poleVisibility[key] ?? false;
                 }
             }
-
-            // Re-render viewport
-            this.renderer.render(this.scene, this.camera);
+            if (ownsCaptureBatch) this.endCaptureBatch();
         }
         return dataURL;
     }
@@ -4263,6 +5998,10 @@ export class PoseViewerCore {
 
     clearSAMMeshOverlay() {
         this._clearImportedFigureGroup('_samMeshOverlayGroup');
+        if (this._samMeshOverlayWorldKps && this._hmr2WorldKps === this._samMeshOverlayWorldKps) {
+            this._clearImportedFigureGroup('_hmr2FigureGroup');
+            this._hmr2WorldKps = null;
+        }
         this._samMeshOverlayWorldKps = null;
         this._samMeshOverlaySourceFrame = null;
         this._samProjectionCameraFrame = null;
@@ -4287,8 +6026,7 @@ export class PoseViewerCore {
     }
 
     _getSAMProjectionViewTarget(camera = this.captureCamera) {
-        const sceneCenter = this._samProjectionCameraFrame?.sceneCenter;
-        const center = sceneCenter ? new this.THREE.Vector3(...sceneCenter) : (this.meshCenter || new this.THREE.Vector3(0, 10, 0));
+        const center = this.meshCenter || new this.THREE.Vector3(0, 10, 0);
         if (!camera || !this.THREE) return center.clone();
         const forward = new this.THREE.Vector3(0, 0, -1).applyQuaternion(camera.quaternion).normalize();
         const toCenter = center.clone().sub(camera.position);
@@ -4299,16 +6037,23 @@ export class PoseViewerCore {
         return camera.position.clone().addScaledVector(forward, depth);
     }
 
-    _applySAMProjectionCaptureCamera(width, height, zoom = 1.0, offsetX = 0, offsetY = 0, yawDeg = 0, pitchDeg = 0, distanceScale = 1.0) {
+    _applySAMProjectionCaptureCamera(width, height, zoom = 1.0, offsetX = 0, offsetY = 0, yawDeg = 0, pitchDeg = 0) {
         const frame = this._samProjectionCameraFrame;
         if (!frame || !this.THREE || !this.captureCamera) return false;
         const cameraPosition = frame.cameraPosition;
         const fov = Number(frame.fov);
-        if (!cameraPosition || !Number.isFinite(fov) || fov <= 0) return false;
+        const projectionZoom = Number(frame.projection_zoom ?? 1);
+        if (
+            !cameraPosition
+            || !Number.isFinite(fov)
+            || fov <= 0
+            || !Number.isFinite(projectionZoom)
+            || projectionZoom <= 0
+        ) return false;
 
         this.captureCamera.aspect = (Number(width) || 1024) / Math.max(1, Number(height) || 1024);
         this.captureCamera.fov = fov;
-        this.captureCamera.zoom = Number(zoom) || 1.0;
+        this.captureCamera.zoom = (Number(zoom) || 1.0) * projectionZoom;
         this.captureCamera.up.set(0, 1, 0);
         this.captureCamera.position.set(
             Number(cameraPosition.x) || 0,
@@ -4341,9 +6086,6 @@ export class PoseViewerCore {
             this.captureCamera.position.copy(orbitTarget).add(offset);
             this.captureCamera.lookAt(orbitTarget);
         }
-        const distanceTarget = this._getSAMProjectionViewTarget(this.captureCamera);
-        this.captureCamera.position.sub(distanceTarget).multiplyScalar(distanceScale).add(distanceTarget);
-        this.captureCamera.lookAt(distanceTarget);
         this.captureCamera.updateProjectionMatrix();
 
         if (this.refPlane) {
@@ -4355,7 +6097,7 @@ export class PoseViewerCore {
             this.refPlane.scale.set(w, h, 1);
             this.refPlane.rotation.set(0, 0, 0);
         }
-        if (this.captureFrame && this.options.showCaptureFrame !== false) {
+        if (this.captureFrame) {
             const frameCenter = this._getSAMProjectionViewTarget(this.captureCamera);
             const planeDist = Math.max(1e-5, this.captureCamera.position.distanceTo(frameCenter));
             const vFOV = (this.captureCamera.fov * Math.PI) / 180;
@@ -4365,8 +6107,6 @@ export class PoseViewerCore {
             this.captureFrame.scale.set(w / 2, h / 2, 1);
             this.captureFrame.lookAt(this.captureCamera.position);
             this.captureFrame.visible = true;
-        } else if (this.captureFrame) {
-            this.captureFrame.visible = false;
         }
         if (this.captureHelper) {
             this.captureHelper.update();
@@ -4376,7 +6116,7 @@ export class PoseViewerCore {
         return true;
     }
 
-    setSAMMeshOverlayData(meshData, poseData, sourceFrame = null) {
+    setSAMMeshOverlayData(meshData, poseData) {
         if (!this.THREE || !this.scene || !meshData || !Array.isArray(meshData.vertices)) return false;
 
         this.clearSAMMeshOverlay();
@@ -4387,24 +6127,22 @@ export class PoseViewerCore {
         const named = this._buildSAM3DNamedPoints(overlayPose);
         const leftHip = named.left_hip || named.thigh_l;
         const rightHip = named.right_hip || named.thigh_r;
-        const pelvisSource = (leftHip && rightHip)
+        const native = meshData.native_projection ? this._nativeSAMPoseFrame : null;
+        const pelvisSource = native?.sourceCenter.toArray() || ((leftHip && rightHip)
             ? [
                 (leftHip[0] + rightHip[0]) * 0.5,
                 (leftHip[1] + rightHip[1]) * 0.5,
                 (leftHip[2] + rightHip[2]) * 0.5,
             ]
-            : (named.pelvis || null);
+            : (named.pelvis || null));
         const neckSource = named.neck || named.neck_01 || null;
-        const savedAnchor = sourceFrame?.pelvisWorld;
-        const restoreFrame = Array.isArray(savedAnchor) && savedAnchor.length === 3
-            && savedAnchor.every(Number.isFinite) && Number.isFinite(sourceFrame.scale) && sourceFrame.scale > 0;
-        const pelvisWorld = restoreFrame ? new this.THREE.Vector3(...savedAnchor)
-            : (this._getBoneWorldPositionForImport('pelvis') || this._getBoneWorldPositionForImport('spine_01'));
+        const pelvisWorld = native ? this.skinnedMesh.localToWorld(native.center.clone())
+            : this._getBoneWorldPositionForImport('pelvis') || this._getBoneWorldPositionForImport('spine_01');
         const neckWorld = this._getBoneWorldPositionForImport('neck_01') || this._getBoneWorldPositionForImport('head');
         if (!pelvisSource || !pelvisWorld) return false;
 
-        let scale = restoreFrame ? sourceFrame.scale : 1.0;
-        if (!restoreFrame && neckSource && neckWorld) {
+        let scale = native ? native.scale * this.skinnedMesh.getWorldScale(new this.THREE.Vector3()).x : 1.0;
+        if (!native && neckSource && neckWorld) {
             const sourceLen = Math.hypot(
                 neckSource[0] - pelvisSource[0],
                 neckSource[1] - pelvisSource[1],
@@ -4551,6 +6289,49 @@ export class PoseViewerCore {
         };
     }
 
+    /**
+     * Apply already-normalized world-space body landmarks through the same
+     * alignment stages used by the current image-pose importer. This is also
+     * the canonical entry point for skeletal sources such as Mixamo FBX.
+     */
+    applyWorldKeypointImport(worldKps, options = {}) {
+        if (!worldKps?.pelvis || !this.bones || !this.skinnedMesh || !this.ikController) return false;
+
+        const importTargets = this._buildSAM3DImportTargetsFromWorldKps(worldKps);
+        if (!importTargets) return false;
+
+        if (options.drawFigure !== false) {
+            this._hmr2WorldKps = worldKps;
+            this._drawHMR2Figure(worldKps);
+        }
+        this._applyImportPelvisAndTorso(worldKps, options.shoulderYOffset || 0);
+        if (options.placeHipRoots !== false) {
+            this._placeSAM3DHipRoots(importTargets.worldKps || worldKps);
+        }
+        this._applySAM3DTargetIK(importTargets, {
+            includeSpine: options.includeSpine !== false,
+            normalizeLimbs: options.normalizeLimbs !== false,
+            normalizeArms: options.normalizeArms !== false,
+            normalizeLegs: options.normalizeLegs !== false,
+            drawNormalizedFigure: options.drawFigure !== false,
+        });
+
+        const alignedWorldKps = importTargets.worldKps || worldKps;
+        if (options.alignHead !== false) this._applySAM3DHeadLineRetarget(alignedWorldKps);
+        if (options.alignHands !== false) this._applySAM3DHandPointRetarget(alignedWorldKps);
+        if (options.alignFeet !== false) {
+            this._applySAM3DFootPointRetarget(alignedWorldKps, options.footLocalRotations || null);
+        }
+
+        if (this.skeleton) this.skeleton.update();
+        this.skinnedMesh.updateMatrixWorld(true);
+        this.updateIKEffectorPositions?.();
+        if (options.updateMarkers !== false) this.updateMarkers();
+        this.requestRender();
+        if (options.dispatchPoseChange !== false) this.dispatchPoseChange();
+        return true;
+    }
+
     _placeSAM3DHipRoots(worldKps) {
         if (!this.THREE || !this.skinnedMesh || !this.bones || !worldKps) return false;
         this.skinnedMesh.updateMatrixWorld(true);
@@ -4572,47 +6353,62 @@ export class PoseViewerCore {
         return applied;
     }
 
-    fitCurrentPoseToSAMMeshOverlay(shoulderYOffset = 0) {
-        const worldKps = this._samMeshOverlayWorldKps;
-        if (!worldKps?.pelvis || !this.bones || !this.skinnedMesh) return false;
-
-        const importTargets = this._buildSAM3DImportTargetsFromWorldKps(worldKps);
-        if (!importTargets) return false;
-
-        this._hmr2WorldKps = worldKps;
-        this._drawHMR2Figure(worldKps);
-        // VNCCS eedaed79: fit joint roots and segment lengths before solving IK.
-        for (let pass = 0; pass < 6; pass++) {
+    fitCurrentPoseToSAMMeshOverlay(shoulderYOffset = 0, options = {}) {
+        const sourceWorldKps = this._samMeshOverlayWorldKps;
+        const worldKps = this._retargetSAM3DShoulderHeights(sourceWorldKps, options.poseData);
+        const passCount = 6;
+        for (let pass = 0; pass < passCount; pass++) {
             this.fitSAM3DJointRootLengthsToWorldKps(worldKps);
             this.fitSAM3DLimbLengthsToWorldKps(worldKps);
-            this._applyImportPelvisAndTorso(worldKps, shoulderYOffset);
-            this._placeSAM3DHipRoots(worldKps);
-            this._applySAM3DTargetIK(importTargets, {
+            const finalPass = pass === passCount - 1;
+            const applied = this.applyWorldKeypointImport(worldKps, {
+                shoulderYOffset,
+                // Solve the torso/head once. Later passes only converge limb-root
+                // proportions and IK, so the allowed smaller head cannot drift.
                 includeSpine: pass === 0,
                 normalizeLimbs: false,
-                drawNormalizedFigure: false,
+                footLocalRotations: this._sam3dImportedFootLocalRotations || null,
+                drawFigure: finalPass && worldKps === sourceWorldKps,
+                updateMarkers: finalPass,
+                dispatchPoseChange: finalPass && options.dispatchPoseChange !== false,
             });
+            if (!applied) return false;
         }
-        // Rotating the head cannot correct a different neck length or pivot.
-        for (const [name, target] of [['neck_01', worldKps.neck], ['head', worldKps.head]]) {
-            const bone = this.bones[name];
-            if (!bone?.parent || !target) continue;
-            bone.parent.updateMatrixWorld(true);
-            bone.position.copy(bone.parent.worldToLocal(target.clone()));
-            bone.updateMatrixWorld(true);
-        }
-        this._applySAM3DHeadLineRetarget(worldKps);
-        this._applySAM3DHandPointRetarget(worldKps);
-        this._applySAM3DFootPointRetarget(worldKps);
-
-        if (this.skeleton) this.skeleton.update();
-        this.skinnedMesh.updateMatrixWorld(true);
-        this.updateIKEffectorPositions();
-        this.updatePoleTargetPositions();
-        this.updateMarkers();
-        this.requestRender();
-        this.dispatchPoseChange();
         return true;
+    }
+
+    _retargetSAM3DShoulderHeights(worldKps, data) {
+        if (!worldKps?.neck || !worldKps.pelvis || !Array.isArray(data?.rest_joint_coords)) return worldKps;
+
+        const { Vector3 } = this.THREE;
+        const source = this._buildSAM3DNamedPoints({ joint_coords: data.rest_joint_coords });
+        const targetRest = (name) => this.bones[name]?.userData?.headPos;
+        const difference = (start, end) => start && end
+            ? new Vector3(...end).sub(new Vector3(...start))
+            : null;
+        const sourcePelvis = this._averageSAM3DPoint(source, ['left_hip', 'right_hip']) || source.pelvis;
+        const sourceUp = difference(sourcePelvis, source.neck);
+        const targetUp = difference(targetRest('pelvis'), targetRest('neck_01'));
+        const sourceLengthSq = sourceUp?.lengthSq();
+        const targetLengthSq = targetUp?.lengthSq();
+        if (!(sourceLengthSq > 1e-8 && targetLengthSq > 1e-8)) return worldKps;
+
+        const posedUp = worldKps.neck.clone().sub(worldKps.pelvis);
+        const retargeted = { ...worldKps };
+        for (const [side, shoulder] of [['l', 'left_shoulder'], ['r', 'right_shoulder']]) {
+            const sourceClavicle = difference(source[`clavicle_${side}`], source[shoulder]);
+            const targetClavicle = difference(targetRest(`clavicle_${side}`), targetRest(`upperarm_${side}`));
+            if (!worldKps[shoulder] || !sourceClavicle || !targetClavicle) continue;
+
+            // Remove the neutral rig difference along the posed torso, preserving
+            // the measured shrug and the elbow and wrist fitting targets.
+            const offset = targetClavicle.dot(targetUp) / targetLengthSq
+                - sourceClavicle.dot(sourceUp) / sourceLengthSq;
+            if (Number.isFinite(offset)) {
+                retargeted[shoulder] = worldKps[shoulder].clone().addScaledVector(posedUp, offset);
+            }
+        }
+        return retargeted;
     }
 
     fitSAM3DJointRootLengthsToWorldKps(worldKps) {
@@ -4710,6 +6506,10 @@ export class PoseViewerCore {
             this.updateBoneLengthScale(group, value);
         }
         return Object.keys(fitted).length ? fitted : null;
+    }
+
+    fitSAM3DArmLengthsToWorldKps(worldKps) {
+        return this.fitSAM3DLimbLengthsToWorldKps(worldKps);
     }
 
     _estimateCurrentModelHeight() {
@@ -5156,80 +6956,207 @@ export class PoseViewerCore {
         this.skinnedMesh.updateMatrixWorld(true);
     }
 
-    _applySAM3DFootPointRetarget(worldKps) {
+    _getFootToeSurfaceData(side) {
+        if (!this.THREE || !this.skinnedMesh || !this.bones || !this.boneList) return null;
+        const geometry = this.skinnedMesh.geometry;
+        const position = geometry?.attributes?.position;
+        const skinIndex = geometry?.attributes?.skinIndex;
+        const skinWeight = geometry?.attributes?.skinWeight;
+        const foot = this.bones[`foot_${side}`];
+        const ball = this.bones[`ball_${side}`];
+        const initialBallOffset = this.initialBoneStates?.[`ball_${side}`]?.position;
+        if (!position || !skinIndex || !skinWeight || !foot || !ball || !initialBallOffset) return null;
+
+        if (this._footToeSurfaceVertexCache?.geometry !== geometry) {
+            this._footToeSurfaceVertexCache = { geometry };
+        }
+        let data = this._footToeSurfaceVertexCache[side];
+        if (!data) {
+            const footIndex = this.boneList.indexOf(foot);
+            const ballIndex = this.boneList.indexOf(ball);
+            if (footIndex < 0 || ballIndex < 0) return null;
+
+            const forward = initialBallOffset.clone().normalize();
+            const footHead = new this.THREE.Vector3(...(foot.userData?.headPos || [0, 0, 0]));
+            const candidates = [];
+            const restPoint = new this.THREE.Vector3();
+            for (let index = 0; index < position.count; index++) {
+                let relatedWeight = 0;
+                for (let slot = 0; slot < 4; slot++) {
+                    const boneIndex = skinIndex.getComponent(index, slot);
+                    if (boneIndex === footIndex || boneIndex === ballIndex) {
+                        relatedWeight += skinWeight.getComponent(index, slot);
+                    }
+                }
+                if (relatedWeight < 0.35) continue;
+                restPoint.fromBufferAttribute(position, index);
+                candidates.push({
+                    index,
+                    projection: restPoint.clone().sub(footHead).dot(forward),
+                });
+            }
+            candidates.sort((a, b) => b.projection - a.projection);
+            const indices = candidates.slice(0, 24).map((item) => item.index);
+            if (!indices.length) return null;
+
+            const restAnchor = new this.THREE.Vector3();
+            for (const index of indices) {
+                restPoint.fromBufferAttribute(position, index);
+                restAnchor.add(restPoint);
+            }
+            restAnchor.multiplyScalar(1 / indices.length);
+
+            // Bones are created in the same unrotated model-space frame as the
+            // rest vertices. This vector therefore calibrates the actual end of
+            // the rendered toes, rather than the shorter ball_* helper bone.
+            const localForward = restAnchor.clone().sub(footHead);
+            if (localForward.lengthSq() < 1e-8) localForward.copy(initialBallOffset);
+            localForward.normalize();
+            const localDorsal = new this.THREE.Vector3(0, 1, 0);
+            localDorsal.sub(localForward.clone().multiplyScalar(localDorsal.dot(localForward)));
+            if (localDorsal.lengthSq() < 1e-8) localDorsal.set(0, 0, 1);
+            localDorsal.normalize();
+            const localMedial = new this.THREE.Vector3()
+                .crossVectors(localForward, localDorsal)
+                .normalize();
+            data = { indices, restAnchor, localForward, localDorsal, localMedial };
+            this._footToeSurfaceVertexCache[side] = data;
+        }
+        return data;
+    }
+
+    _getCurrentFootToeSurfaceAnchor(side) {
+        const data = this._getFootToeSurfaceData(side);
+        const position = this.skinnedMesh?.geometry?.attributes?.position;
+        if (!data?.indices?.length || !position || typeof this.skinnedMesh.applyBoneTransform !== 'function') {
+            return null;
+        }
+
+        this.skinnedMesh.updateMatrixWorld(true);
+        if (this.skeleton) this.skeleton.update();
+        const anchor = new this.THREE.Vector3();
+        const point = new this.THREE.Vector3();
+        for (const index of data.indices) {
+            point.fromBufferAttribute(position, index);
+            this.skinnedMesh.applyBoneTransform(index, point);
+            point.applyMatrix4(this.skinnedMesh.matrixWorld);
+            anchor.add(point);
+        }
+        return anchor.multiplyScalar(1 / data.indices.length);
+    }
+
+    _applySAM3DFootPointRetarget(worldKps, footLocalRotations = null) {
         if (!this.THREE || !this.bones || !this.skinnedMesh || !worldKps) return;
 
         const applySide = (side) => {
             const footName = `foot_${side}`;
             const foot = this.bones?.[footName];
-            if (!foot) return;
+            const ballName = `ball_${side}`;
+            const ball = this.bones?.[ballName] || foot?.children?.find((item) => item?.isBone) || null;
+            if (!foot || !ball) return;
 
             const ankle = worldKps[side === 'l' ? 'left_ankle' : 'right_ankle'];
             const bigToe = worldKps[side === 'l' ? 'left_big_toe' : 'right_big_toe'];
             const smallToe = worldKps[side === 'l' ? 'left_small_toe' : 'right_small_toe'];
             const heel = worldKps[side === 'l' ? 'left_heel' : 'right_heel'];
-            const toe = bigToe && smallToe ? bigToe.clone().add(smallToe).multiplyScalar(0.5) : (bigToe || smallToe);
-            if (!ankle || !toe) return;
+            const knee = worldKps[side === 'l' ? 'left_knee' : 'right_knee'];
+            if (!ankle || !bigToe || !smallToe) return;
 
-            const targetForward = toe.clone().sub(ankle);
+            const toeCenter = bigToe.clone().add(smallToe).multiplyScalar(0.5);
+            const surfaceData = this._getFootToeSurfaceData(side);
+            const initialBallOffset = this.initialBoneStates?.[ballName]?.position || ball.position;
+            const localForward = surfaceData?.localForward?.clone() || initialBallOffset.clone().normalize();
+            const localDorsal = surfaceData?.localDorsal?.clone() || new this.THREE.Vector3(0, 1, 0);
+            localDorsal.sub(localForward.clone().multiplyScalar(localDorsal.dot(localForward)));
+            if (localForward.lengthSq() < 1e-8 || localDorsal.lengthSq() < 1e-8) return;
+            localForward.normalize();
+            localDorsal.normalize();
+            const localMedial = new this.THREE.Vector3()
+                .crossVectors(localForward, localDorsal)
+                .normalize();
+
+            // foot_* is the ankle pivot. Its child ball_* must aim from that
+            // pivot to the SAM toe centre; heel->toe is a sole direction and is
+            // not a valid ankle-bone target (it lifts/twists the whole foot).
+            const targetForward = toeCenter.clone().sub(ankle);
             if (targetForward.lengthSq() < 1e-8) return;
+            targetForward.normalize();
 
-            const ball = this.bones?.[`ball_${side}`] || foot.children?.find((item) => item?.isBone) || null;
-            const getPos = (bone) => {
-                const position = new this.THREE.Vector3();
-                bone.getWorldPosition(position);
-                return position;
-            };
-            const footPos = getPos(foot);
+            const toeWidth = bigToe.clone().sub(smallToe).normalize();
+            const soleDirection = heel ? toeCenter.clone().sub(heel) : targetForward.clone();
+            let targetDorsal = new this.THREE.Vector3().crossVectors(toeWidth, soleDirection);
+            targetDorsal.sub(targetForward.clone().multiplyScalar(targetDorsal.dot(targetForward)));
+            if (targetDorsal.lengthSq() < 1e-8) {
+                targetDorsal.crossVectors(toeWidth, targetForward);
+            }
+            if (targetDorsal.lengthSq() < 1e-8) return;
+            targetDorsal.normalize();
 
-            const footWorld = foot.getWorldQuaternion(new this.THREE.Quaternion());
-            const currentToe = ball
-                ? getPos(ball)
-                : footPos.clone().add(new this.THREE.Vector3(0, 0, 1).applyQuaternion(footWorld));
-            const currentForward = currentToe.clone().sub(footPos);
-            if (currentForward.lengthSq() < 1e-8) return;
+            // The toe triangle has two valid normals. SAM joint rotation is used
+            // only to select the correct half-space after its forward axis has been
+            // aligned to the heel-to-toe vector. This preserves SAM's sole/top
+            // choice without trusting its incompatible MHR foot bone axes.
+            const importedLocalRotation = footLocalRotations?.[footName];
+            if (importedLocalRotation && foot.parent) {
+                const hintedWorld = foot.parent.getWorldQuaternion(new this.THREE.Quaternion())
+                    .multiply(importedLocalRotation.clone())
+                    .normalize();
+                const hintedForward = localForward.clone().applyQuaternion(hintedWorld).normalize();
+                const hintedDorsal = localDorsal.clone().applyQuaternion(hintedWorld).normalize();
+                const forwardCorrection = new this.THREE.Quaternion()
+                    .setFromUnitVectors(hintedForward, targetForward);
+                hintedDorsal.applyQuaternion(forwardCorrection);
+                if (targetDorsal.dot(hintedDorsal) < 0) targetDorsal.negate();
+            } else if (knee) {
+                const targetTowardKnee = knee.clone().sub(ankle);
+                targetTowardKnee.sub(targetForward.clone().multiplyScalar(targetTowardKnee.dot(targetForward)));
+                if (targetTowardKnee.lengthSq() > 1e-8 && targetDorsal.dot(targetTowardKnee) < 0) {
+                    targetDorsal.negate();
+                }
+            }
 
-            const delta = new this.THREE.Quaternion().setFromUnitVectors(
-                currentForward.normalize(),
-                targetForward.clone().normalize(),
-            ).normalize();
-            this._applyBoneWorldDelta(foot, delta);
+            const targetMedial = new this.THREE.Vector3().crossVectors(targetForward, targetDorsal).normalize();
+
+            const localBasis = new this.THREE.Matrix4().makeBasis(localMedial, localForward, localDorsal);
+            const targetBasis = new this.THREE.Matrix4().makeBasis(targetMedial, targetForward, targetDorsal);
+            const localBasisRotation = new this.THREE.Quaternion().setFromRotationMatrix(localBasis).normalize();
+            const targetBasisRotation = new this.THREE.Quaternion().setFromRotationMatrix(targetBasis).normalize();
+            const desiredWorldRotation = targetBasisRotation.multiply(localBasisRotation.invert()).normalize();
+
+            this._setBoneWorldQuaternion(foot, desiredWorldRotation);
             this.skinnedMesh.updateMatrixWorld(true);
 
-            const knee = worldKps[side === 'l' ? 'left_knee' : 'right_knee'];
-            if (heel || knee) {
-                const parentPos = foot.parent ? getPos(foot.parent) : null;
-                const alignedFootPos = getPos(foot);
-                const alignedToe = ball
-                    ? getPos(ball)
-                    : alignedFootPos.clone().add(new this.THREE.Vector3(0, 0, 1).applyQuaternion(foot.getWorldQuaternion(new this.THREE.Quaternion())));
-                const rollAxis = toe.clone().sub(ankle);
-                const currentPlaneRef = parentPos ? parentPos.clone().sub(alignedFootPos) : null;
-                // 两侧参考向量必须同方向：calf→ankle 是「朝上」，而 heel→ankle 的
-                // 反向量（ankle→heel）是「朝下」。以前这里直接拿 heel-ankle 当同侧参考，
-                // 符号跟小腿相反，roll 修正会整整翻 180°，脚掌朝上、脚趾反折。
-                const targetPlaneRef = knee
-                    ? knee.clone().sub(ankle)
-                    : (heel ? ankle.clone().sub(heel) : null);
-                if (rollAxis.lengthSq() > 1e-8 && currentPlaneRef?.lengthSq() > 1e-8 && targetPlaneRef?.lengthSq() > 1e-8) {
-                    rollAxis.normalize();
-                    const currentNormal = new this.THREE.Vector3().crossVectors(
-                        alignedToe.clone().sub(alignedFootPos),
-                        currentPlaneRef,
+            // foot_* is already at the SAM ankle because the leg IK ran before
+            // this method. Rotate and uniformly scale the rendered foot around
+            // that fixed pivot so its real toe surface reaches the SAM toe. Never
+            // translate the ankle target and never change calf/foot bone offsets.
+            const targetLength = ankle.distanceTo(toeCenter);
+            if (targetLength > 1e-6 && surfaceData) {
+                for (let pass = 0; pass < 4; pass++) {
+                    const footPosition = foot.getWorldPosition(new this.THREE.Vector3());
+                    const currentToe = this._getCurrentFootToeSurfaceAnchor(side);
+                    if (!currentToe) break;
+                    const currentVector = currentToe.sub(footPosition);
+                    const currentLength = currentVector.length();
+                    if (currentLength < 1e-6) break;
+
+                    const directionCorrection = new this.THREE.Quaternion().setFromUnitVectors(
+                        currentVector.clone().multiplyScalar(1 / currentLength),
+                        targetForward
                     );
-                    const targetNormal = new this.THREE.Vector3().crossVectors(
-                        toe.clone().sub(ankle),
-                        targetPlaneRef,
-                    );
-                    currentNormal.sub(rollAxis.clone().multiplyScalar(currentNormal.dot(rollAxis)));
-                    targetNormal.sub(rollAxis.clone().multiplyScalar(targetNormal.dot(rollAxis)));
-                    if (currentNormal.lengthSq() > 1e-8 && targetNormal.lengthSq() > 1e-8) {
-                        currentNormal.normalize();
-                        targetNormal.normalize();
-                        const rollDelta = new this.THREE.Quaternion().setFromUnitVectors(currentNormal, targetNormal).normalize();
-                        this._applyBoneWorldDelta(foot, rollDelta);
-                        this.skinnedMesh.updateMatrixWorld(true);
+                    if (directionCorrection.angleTo(new this.THREE.Quaternion()) > 1e-7) {
+                        const currentWorld = foot.getWorldQuaternion(new this.THREE.Quaternion());
+                        this._setBoneWorldQuaternion(
+                            foot,
+                            directionCorrection.multiply(currentWorld).normalize()
+                        );
                     }
+
+                    const scaleRatio = targetLength / currentLength;
+                    if (Number.isFinite(scaleRatio) && Math.abs(scaleRatio - 1) > 1e-5) {
+                        foot.scale.multiplyScalar(Math.max(0.5, Math.min(2, scaleRatio)));
+                    }
+                    this.skinnedMesh.updateMatrixWorld(true);
                 }
             }
         };
@@ -5352,6 +7279,18 @@ export class PoseViewerCore {
         return { left, right };
     }
 
+    _relocateSAM3DEyeTargetsToHead(worldKps, target, currentHeadPivot) {
+        if (!this.THREE || !target?.left || !target?.right || !currentHeadPivot) return target;
+        const sourceHeadPivot = worldKps?.head || worldKps?.neck_tail || worldKps?.neck;
+        if (!sourceHeadPivot) return target;
+
+        const translation = currentHeadPivot.clone().sub(sourceHeadPivot);
+        return {
+            left: target.left.clone().add(translation),
+            right: target.right.clone().add(translation),
+        };
+    }
+
     _faceBasisQuaternion(points) {
         if (!this.THREE || !points?.left || !points?.right || !points?.nose) return null;
         const basis = this._buildFaceBasis(points.left, points.right, points.nose);
@@ -5411,18 +7350,6 @@ export class PoseViewerCore {
         }
 
         return applied;
-    }
-
-    _relocateSAM3DEyeTargetsToHead(worldKps, target, currentHeadPivot) {
-        if (!this.THREE || !target?.left || !target?.right || !currentHeadPivot) return target;
-        const sourceHeadPivot = worldKps?.head || worldKps?.neck_tail || worldKps?.neck;
-        if (!sourceHeadPivot) return target;
-
-        const translation = currentHeadPivot.clone().sub(sourceHeadPivot);
-        return {
-            left: target.left.clone().add(translation),
-            right: target.right.clone().add(translation),
-        };
     }
 
     _applySAM3DEyePairRetarget(worldKps) {
@@ -5778,6 +7705,7 @@ export class PoseViewerCore {
 
         const rows = matrixRows.map((row) => Array.isArray(row) ? row : null);
         if (rows.some((row) => !row || row.length < 3)) return null;
+        if (rows.slice(0, 3).some(row => row.slice(0, 3).some(value => !Number.isFinite(value)))) return null;
 
         const THREE = this.THREE;
         const source = new THREE.Matrix4().set(
@@ -5815,7 +7743,7 @@ export class PoseViewerCore {
             if (!boneName) continue;
             const matrixRows = data.joint_rotations[index];
             const matrix = this._convertSAM3DRotationMatrix(matrixRows);
-            if (!matrix) continue;
+            if (!matrix) return null;
             worldRotations[boneName] = new this.THREE.Quaternion().setFromRotationMatrix(matrix);
         }
         return Object.keys(worldRotations).length ? worldRotations : null;
@@ -6389,15 +8317,9 @@ export class PoseViewerCore {
             return Math.hypot(b[0] - a[0], b[1] - a[1], b[2] - a[2]);
         };
         const distWorld = (a, b) => (a && b ? a.distanceTo(b) : 0);
-        const avg = (...values) => {
-            const valid = values.filter((value) => Number.isFinite(value) && value > 1e-5);
-            if (!valid.length) return 0;
-            return valid.reduce((sum, value) => sum + value, 0) / valid.length;
-        };
-        const sliderFromScale = (scale, minScale = 0.75, maxScale = 1.25) => {
+        const sliderFromScale = (scale) => {
             if (!Number.isFinite(scale)) return 0.5;
-            const clamped = Math.max(minScale, Math.min(maxScale, scale));
-            return Math.max(0, Math.min(1, clamped - 0.5));
+            return Math.max(0, Math.min(1, scale - 0.5));
         };
 
         const rest = {
@@ -6434,18 +8356,17 @@ export class PoseViewerCore {
             const sourceLower = distArray(sourceMid, sourceEnd);
             const restUpper = distWorld(restRoot, restMid);
             const restLower = distWorld(restMid, restEnd);
-            const sourceTotal = sourceUpper + sourceLower;
-            const restTotal = restUpper + restLower;
-            if (sourceTotal <= 1e-5 || restTotal <= 1e-5 || restUpper <= 1e-5 || restLower <= 1e-5) {
+            if (
+                sourceUpper <= 1e-5
+                || sourceLower <= 1e-5
+                || restUpper <= 1e-5
+                || restLower <= 1e-5
+            ) {
                 return [0.5, 0.5];
             }
-            const targetTotal = Math.max(restTotal * 0.55, Math.min(restTotal * 1.35, sourceTotal * worldScale));
-            const upperRatio = Math.max(0.30, Math.min(0.70, sourceUpper / sourceTotal));
-            const targetUpper = targetTotal * upperRatio;
-            const targetLower = targetTotal - targetUpper;
             return [
-                sliderFromScale(targetUpper / restUpper, 0.55, 1.35),
-                sliderFromScale(targetLower / restLower, 0.55, 1.35),
+                sliderFromScale((sourceUpper * worldScale) / restUpper),
+                sliderFromScale((sourceLower * worldScale) / restLower),
             ];
         };
 
@@ -6505,7 +8426,6 @@ export class PoseViewerCore {
         if (!worldKps || !this.THREE || !this.bones || !this.skinnedMesh) return;
 
         const THREE = this.THREE;
-        const includeHead = options.includeHead !== false;
         const pelvisBone = this.bones.pelvis || this.bones.spine_01;
         if (pelvisBone && worldKps.pelvis) {
             const localTarget = worldKps.pelvis.clone();
@@ -6541,13 +8461,16 @@ export class PoseViewerCore {
             clavicle_l: 'upperarm_l',
         };
 
-        const applyFK = (boneName, parentKpName, childKpName) => {
+        const applyFK = (boneName, parentKpName, childKpName, targetFromBoneOrigin = false) => {
             const parentPoint = worldKps[parentKpName];
             const childPoint = worldKps[childKpName];
             const bone = this.bones[boneName];
             if (!parentPoint || !childPoint || !bone) return;
 
-            const targetDir = new THREE.Vector3().subVectors(childPoint, parentPoint).normalize();
+            const boneWorldPosition = new THREE.Vector3();
+            bone.getWorldPosition(boneWorldPosition);
+            const targetOrigin = targetFromBoneOrigin ? boneWorldPosition : parentPoint;
+            const targetDir = new THREE.Vector3().subVectors(childPoint, targetOrigin).normalize();
             if (targetDir.lengthSq() < 0.001) return;
 
             const childBone = childBoneMap[boneName] ? this.bones[childBoneMap[boneName]] : null;
@@ -6587,8 +8510,8 @@ export class PoseViewerCore {
             if (worldKps.left_shoulder) worldKps.left_shoulder = worldKps.left_shoulder.clone().setY(worldKps.left_shoulder.y + shoulderYOffset);
         }
 
-        applyFK('clavicle_r', 'neck', 'right_shoulder');
-        applyFK('clavicle_l', 'neck', 'left_shoulder');
+        applyFK('clavicle_r', 'neck', 'right_shoulder', true);
+        applyFK('clavicle_l', 'neck', 'left_shoulder', true);
     }
 
     _buildWorldKeypointsFromSAM3D(data) {
@@ -6677,6 +8600,8 @@ export class PoseViewerCore {
 
         const includeSpine = options.includeSpine !== false;
         const normalizeLimbs = options.normalizeLimbs !== false;
+        const normalizeArms = normalizeLimbs && options.normalizeArms !== false;
+        const normalizeLegs = normalizeLimbs && options.normalizeLegs !== false;
         const setEffectorTarget = (name, target) => {
             const effector = this.ikController?.effectors?.[name];
             if (effector && target) effector.position.copy(target);
@@ -6767,50 +8692,54 @@ export class PoseViewerCore {
         }
 
         if (normalizeLimbs) {
-            normalizeChain({
-                chainKey: 'rightArm',
-                rootBone: 'upperarm_r',
-                midBone: 'lowerarm_r',
-                endBone: 'hand_r',
-                rootKp: 'right_shoulder',
-                midKp: 'right_elbow',
-                endKp: 'right_wrist',
-                effectorName: 'hand_r',
-                attachedPoints: SAM3D_FINGER_POINT_NAMES.filter((name) => name.endsWith('_r')),
-            });
-            normalizeChain({
-                chainKey: 'leftArm',
-                rootBone: 'upperarm_l',
-                midBone: 'lowerarm_l',
-                endBone: 'hand_l',
-                rootKp: 'left_shoulder',
-                midKp: 'left_elbow',
-                endKp: 'left_wrist',
-                effectorName: 'hand_l',
-                attachedPoints: SAM3D_FINGER_POINT_NAMES.filter((name) => name.endsWith('_l')),
-            });
-            normalizeChain({
-                chainKey: 'rightLeg',
-                rootBone: 'thigh_r',
-                midBone: 'calf_r',
-                endBone: 'foot_r',
-                rootKp: 'right_hip',
-                midKp: 'right_knee',
-                endKp: 'right_ankle',
-                effectorName: 'foot_r',
-                attachedPoints: SAM3D_FOOT_POINT_NAMES.filter((name) => name.startsWith('right_')),
-            });
-            normalizeChain({
-                chainKey: 'leftLeg',
-                rootBone: 'thigh_l',
-                midBone: 'calf_l',
-                endBone: 'foot_l',
-                rootKp: 'left_hip',
-                midKp: 'left_knee',
-                endKp: 'left_ankle',
-                effectorName: 'foot_l',
-                attachedPoints: SAM3D_FOOT_POINT_NAMES.filter((name) => name.startsWith('left_')),
-            });
+            if (normalizeArms) {
+                normalizeChain({
+                    chainKey: 'rightArm',
+                    rootBone: 'upperarm_r',
+                    midBone: 'lowerarm_r',
+                    endBone: 'hand_r',
+                    rootKp: 'right_shoulder',
+                    midKp: 'right_elbow',
+                    endKp: 'right_wrist',
+                    effectorName: 'hand_r',
+                    attachedPoints: SAM3D_FINGER_POINT_NAMES.filter((name) => name.endsWith('_r')),
+                });
+                normalizeChain({
+                    chainKey: 'leftArm',
+                    rootBone: 'upperarm_l',
+                    midBone: 'lowerarm_l',
+                    endBone: 'hand_l',
+                    rootKp: 'left_shoulder',
+                    midKp: 'left_elbow',
+                    endKp: 'left_wrist',
+                    effectorName: 'hand_l',
+                    attachedPoints: SAM3D_FINGER_POINT_NAMES.filter((name) => name.endsWith('_l')),
+                });
+            }
+            if (normalizeLegs) {
+                normalizeChain({
+                    chainKey: 'rightLeg',
+                    rootBone: 'thigh_r',
+                    midBone: 'calf_r',
+                    endBone: 'foot_r',
+                    rootKp: 'right_hip',
+                    midKp: 'right_knee',
+                    endKp: 'right_ankle',
+                    effectorName: 'foot_r',
+                    attachedPoints: SAM3D_FOOT_POINT_NAMES.filter((name) => name.startsWith('right_')),
+                });
+                normalizeChain({
+                    chainKey: 'leftLeg',
+                    rootBone: 'thigh_l',
+                    midBone: 'calf_l',
+                    endBone: 'foot_l',
+                    rootKp: 'left_hip',
+                    midKp: 'left_knee',
+                    endKp: 'left_ankle',
+                    effectorName: 'foot_l',
+                    attachedPoints: SAM3D_FOOT_POINT_NAMES.filter((name) => name.startsWith('left_')),
+                });
+            }
             if (normalizedTargets.worldKps) {
                 importTargets.worldKps = normalizedTargets.worldKps;
                 if (options.drawNormalizedFigure !== false) {
@@ -6836,10 +8765,97 @@ export class PoseViewerCore {
         }
     }
 
-    applySAM3DImport(data, shoulderYOffset = 0) {
+    _getNativeSAMSource() {
+        if (!this._nativeSAMSource || !this._nativeSAMPoseBones) return null;
+        if (this.modelRotation.x || this.modelRotation.y || this.modelRotation.z) return null;
+        const matches = this.boneList.every(bone => {
+            const saved = this._nativeSAMPoseBones[bone.name];
+            return saved && bone.position.distanceToSquared(saved.position) < 1e-10
+                && Math.abs(bone.quaternion.dot(saved.rotation)) > 1 - 1e-10;
+        });
+        return matches ? this._nativeSAMSource : null;
+    }
+
+    _applyNativeSAMPose(data, useCamera = true) {
+        const frame = retargetSAMBody(this, data);
+        if (!frame) return false;
+        const previous = this._samMeshOverlaySourceFrame;
+        const sameSource = this._nativeSAMSource === data;
+        this._nativeSAMSource = data;
+        this._nativeSAMPoseFrame = frame;
+        this._nativeSAMPoseBones = Object.fromEntries(this.boneList.map(bone => [
+            bone.name, { position: bone.position.clone(), rotation: bone.quaternion.clone() },
+        ]));
+        this.modelRotation = { x: 0, y: 0, z: 0 };
+        this.skinnedMesh.rotation.set(0, 0, 0);
+        this.boneLengthParams = { ...this.boneLengthParams, ...frame.fitted };
+        this.lastAutoBoneLengthParams = { ...frame.fitted };
+        this.skinnedMesh.updateMatrixWorld(true);
+        this.skeleton?.update();
+        if (this._samMeshOverlayGroup && (!sameSource || !previous)) this.clearSAMMeshOverlay();
+        const pelvisWorld = this.skinnedMesh.localToWorld(frame.center.clone());
+        const scale = frame.scale * this.skinnedMesh.getWorldScale(new this.THREE.Vector3()).x;
+        this._samMeshOverlaySourceFrame = { pelvisWorld, scale, pelvisSource: frame.sourceCenter.toArray() };
+        if (this._samMeshOverlayGroup && previous) {
+            const ratio = scale / previous.scale;
+            const shift = pelvisWorld.clone().addScaledVector(previous.pelvisWorld, -ratio);
+            this._samMeshOverlayGroup.position.multiplyScalar(ratio).add(shift);
+            this._samMeshOverlayGroup.scale.multiplyScalar(ratio);
+            for (const point of Object.values(this._samMeshOverlayWorldKps || {})) {
+                point.multiplyScalar(ratio).add(shift);
+            }
+            if (this._hmr2FigureGroup && this._hmr2WorldKps === this._samMeshOverlayWorldKps) {
+                this._hmr2FigureGroup.position.multiplyScalar(ratio).add(shift);
+                this._hmr2FigureGroup.scale.multiplyScalar(ratio);
+            }
+        }
+        if (useCamera && this.captureCamera) {
+            const { sam_projection } = this.computeSAM3DFrameCameraParams(
+                data, data.image_size?.width, data.image_size?.height, { native_projection: true },
+            ) || {};
+            if (sam_projection) {
+                this.setSAMProjectionCameraFrame(buildEquivalentPerspectiveProjectionFrame(sam_projection, POSE_STUDIO_CAPTURE_FOV));
+            }
+        }
+        this.updateIKEffectorPositions?.();
+        this.updateMarkers();
+        this.requestRender();
+        return true;
+    }
+
+    applySAM3DImport(data, shoulderYOffset = 0, options = {}) {
         if (!this.THREE || !this.bones || !this.skinnedMesh) return false;
 
-        this.recordState();
+        const namedPoints = this._buildSAM3DNamedPoints(data);
+        if (Object.values(namedPoints).some(point => point.slice(0, 3).some(value => !Number.isFinite(value)))) return false;
+        const sourceRotations = this._buildSAM3DWorldRotationMap(data);
+        if (data?.joint_rotations != null && (!Array.isArray(data.joint_rotations)
+            || (data.joint_rotations.length && !sourceRotations))) return false;
+        const restRotations = data?.rest_joint_rotations || data?.rest_joint_rots;
+        if (restRotations != null && (!Array.isArray(restRotations) || (restRotations.length
+            && !this._buildSAM3DWorldRotationMap({ joint_rotations: restRotations, joint_names: data?.joint_names })))) return false;
+        const hasKeypointTargets = this.ikController && (this.bones.pelvis || this.bones.spine_01)
+            && (namedPoints.pelvis || namedPoints.left_hip || namedPoints.right_hip);
+        const hasRotationTargets = sourceRotations && Object.keys(sourceRotations).some(name => (
+            (DEFAULT_WORLD_ROTATION_ORDER.includes(name) && this.bones[name]) || this.bones[SAM3D_TO_MH_BONE_MAP[name]]
+        ));
+        if (!hasKeypointTargets && !hasRotationTargets) return false;
+
+        if (options.recordState !== false) this.recordState();
+        this._sam3dImportedFootLocalRotations = null;
+        if (data.sam3d_pose_fit_source === "native_projection") {
+            const { joint_coords, rest_joint_coords, joint_rotations, rest_joint_rotations,
+                canonical_keypoints_3d, camera, image_size, focal_length } = data;
+            const applied = this._applyNativeSAMPose({
+                joint_coords, rest_joint_coords, joint_rotations, rest_joint_rotations,
+                canonical_keypoints_3d, camera, image_size, focal_length,
+            });
+            if (applied && options.dispatchPoseChange !== false) this.dispatchPoseChange();
+            return applied;
+        }
+        this._nativeSAMSource = null;
+        this._nativeSAMPoseFrame = null;
+        this._nativeSAMPoseBones = null;
         this.modelRotation = { x: 0, y: 0, z: 0 };
         if (this.skinnedMesh) {
             this.skinnedMesh.rotation.set(0, 0, 0);
@@ -6852,54 +8868,73 @@ export class PoseViewerCore {
                 bone.position.copy(this.initialBoneStates[bone.name].position);
             }
         }
-        this.applyBoneLengthScales();
+        // Foot surface fitting changes foot bone scale. It is derived from one
+        // pose and must never be multiplied into the next video sample.
+        const configuredFootScale = Number(this.footScale);
+        const baseFootScale = Number.isFinite(configuredFootScale) && configuredFootScale > 0
+            ? configuredFootScale
+            : 1.0;
+        for (const footName of ['foot_l', 'foot_r']) {
+            this.bones?.[footName]?.scale?.set?.(baseFootScale, baseFootScale, baseFootScale);
+        }
         this.skinnedMesh.updateMatrixWorld(true);
         if (this.skeleton) this.skeleton.update();
 
+        // Match the mannequin's limb proportions to the fitted SAM skeleton
+        // before building IK targets. Position/scale differences should be
+        // handled by body proportions and camera framing, not knee flexion.
+        if (options.fitBoneLengths !== false) {
+            this.autoFitSAM3DBoneLengths(data);
+        } else {
+            // Video frames share one character rig. Reapply the already chosen
+            // proportions after the pose reset instead of deriving a new body
+            // shape from every independently analysed frame.
+            this.applyBoneLengthScales();
+        }
+
         const importTargets = this._buildSAM3DImportTargets(data);
-        const worldKps = importTargets?.worldKps;
+        const worldKps = this._retargetSAM3DShoulderHeights(importTargets?.worldKps, data);
 
         const usedRotationImport = this._applySAM3DRotationImport(data);
+        if (usedRotationImport) {
+            const footLocalRotations = {};
+            for (const footName of ['foot_l', 'foot_r']) {
+                const foot = this.bones?.[footName];
+                if (!foot) continue;
+                footLocalRotations[footName] = foot.quaternion.clone();
+            }
+            if (Object.keys(footLocalRotations).length) {
+                this._sam3dImportedFootLocalRotations = footLocalRotations;
+            }
+        }
 
         if (worldKps?.pelvis) {
-            this._hmr2WorldKps = worldKps;
-            this._drawHMR2Figure(worldKps);
+            return this.applyWorldKeypointImport(worldKps, {
+                shoulderYOffset,
+                includeSpine: !usedRotationImport,
+                normalizeLimbs: true,
+                normalizeArms: true,
+                normalizeLegs: true,
+                placeHipRoots: options.placeHipRoots !== false,
+                // Dense MHR rotations already carry the head orientation. The
+                // eye midpoint is not a compatible head-pivot target and can
+                // tip/flip the MakeHuman head on rear views.
+                alignHead: options.alignHead ?? !usedRotationImport,
+                alignFeet: options.alignFeet !== false,
+                footLocalRotations: this._sam3dImportedFootLocalRotations,
+                dispatchPoseChange: options.dispatchPoseChange !== false,
+            });
         }
 
         if (usedRotationImport) {
-            this._applyImportPelvisAndTorso(worldKps, shoulderYOffset, { includeHead: false });
-            this._applySAM3DTargetIK(importTargets, {
-                includeSpine: false,
-                normalizeLimbs: true,
-            });
-            this._applySAM3DHeadLineRetarget(importTargets.worldKps || worldKps);
-            this._applySAM3DHandPointRetarget(importTargets.worldKps || worldKps);
-            this._applySAM3DFootPointRetarget(importTargets.worldKps || worldKps);
             if (this.skeleton) this.skeleton.update();
             this.skinnedMesh.updateMatrixWorld(true);
             this.updateMarkers();
             this.requestRender();
-            this.dispatchPoseChange();
+            if (options.dispatchPoseChange !== false) this.dispatchPoseChange();
             return true;
         }
-        if (!worldKps || !worldKps.pelvis) return false;
-
-        this._hmr2WorldKps = worldKps;
-        this._drawHMR2Figure(worldKps);
-        this._applyImportPelvisAndTorso(worldKps, shoulderYOffset);
-
-        this._applySAM3DTargetIK(importTargets, {
-            normalizeLimbs: true,
-        });
-        this._applySAM3DHandPointRetarget(importTargets.worldKps || worldKps);
-        this._applySAM3DFootPointRetarget(importTargets.worldKps || worldKps);
-
-        if (this.skeleton) this.skeleton.update();
-        this.skinnedMesh.updateMatrixWorld(true);
-        this.updateMarkers();
-        this.requestRender();
-        this.dispatchPoseChange();
-        return true;
+        return false;
     }
 
     applyHMR2v1Import(data, smplRefHeight = 1.45, shoulderYOffset = 0) {
@@ -6908,7 +8943,18 @@ export class PoseViewerCore {
         const people = data?.people || [];
         const person = people[0];
         const kp3d = person?.keypoints_3d;
-        if (!kp3d) return false;
+        if (!kp3d || typeof kp3d !== 'object' || Array.isArray(kp3d) || !Object.keys(kp3d).length) return false;
+        if (Object.values(kp3d).some(point => !Array.isArray(point) || point.length < 3
+            || point.slice(0, 3).some(value => !Number.isFinite(value)))) return false;
+        const hasRootOrIKTarget = ['pelvis', 'left_wrist', 'right_wrist', 'left_ankle', 'right_ankle']
+            .some(name => kp3d[name]);
+        const hasFKTarget = [
+            ['neck', 'nose'], ['neck', 'left_shoulder'], ['neck', 'right_shoulder'],
+            ['left_shoulder', 'left_elbow'], ['right_shoulder', 'right_elbow'],
+            ['left_hip', 'left_knee'], ['right_hip', 'right_knee'],
+        ].some(([parent, child]) => kp3d[parent] && kp3d[child])
+            || (kp3d.left_ear && kp3d.right_ear && (kp3d.neck || kp3d.nose));
+        if (!this.ikController || (!hasRootOrIKTarget && !hasFKTarget)) return false;
 
         let mannequinPelvis = new this.THREE.Vector3(0, 0, 0);
         const pelvisBone = this.bones.pelvis || this.bones.spine_01;
@@ -7036,22 +9082,20 @@ export class PoseViewerCore {
             applyFK('spine_03', '_s2', 'neck');
         }
 
-        if (includeHead) {
-            const rightEar = worldKps.right_ear;
-            const leftEar = worldKps.left_ear;
-            if (rightEar && leftEar) {
-                worldKps._earMid = new THREE.Vector3(
-                    (rightEar.x + leftEar.x) / 2,
-                    (rightEar.y + leftEar.y) / 2,
-                    (rightEar.z + leftEar.z) / 2,
-                );
-            }
-            if (worldKps._earMid) {
-                applyFK('neck_01', 'neck', '_earMid');
-                if (worldKps.nose) applyFK('head', '_earMid', 'nose');
-            } else {
-                applyFK('neck_01', 'neck', 'nose');
-            }
+        const rightEar = worldKps.right_ear;
+        const leftEar = worldKps.left_ear;
+        if (rightEar && leftEar) {
+            worldKps._earMid = new THREE.Vector3(
+                (rightEar.x + leftEar.x) / 2,
+                (rightEar.y + leftEar.y) / 2,
+                (rightEar.z + leftEar.z) / 2,
+            );
+        }
+        if (worldKps._earMid) {
+            applyFK('neck_01', 'neck', '_earMid');
+            if (worldKps.nose) applyFK('head', '_earMid', 'nose');
+        } else {
+            applyFK('neck_01', 'neck', 'nose');
         }
 
         if (shoulderYOffset !== 0) {
