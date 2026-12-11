@@ -36,9 +36,36 @@
 
 ## 安装
 
-1. 把本目录放到 `webui/extensions/anima-role-ref-kv-forge/`
-2. 把 `anima-role-ref-kv-v3.1.safetensors` 放到 `webui/models/Lora/`
-3. 启动 Forge Neo，日志出现以下两行即正常：
+三种装法，任选一种，效果一样。
+
+**方式一：Install from URL（最省事）**
+
+`Extensions → Install from URL`，粘贴：
+
+```
+https://github.com/373AA/anima-role-ref-kv-forge.git
+```
+
+点 Install，装完重启 UI。
+
+**方式二：从扩展索引里装**
+
+`Extensions → Available`，把 `Load from:` 右边的 **Extension index URL** 输入框换成下面这个，点 `Load from`，列表里会出现「Anima 参考三槽 · Ref Slots」，点 Install：
+
+```
+https://raw.githubusercontent.com/373AA/anima-extensions-index/main/index.json
+```
+
+（官方索引 `AUTOMATIC1111/stable-diffusion-webui-extensions` 自 2024 年底起停更，提交的 PR 不会汇编进 `index.json`，所以这里用自建索引。）
+
+**方式三：手动放目录**
+
+把本目录放到 `webui/extensions/anima-role-ref-kv-forge/`。
+
+装好后还要做两件事：
+
+1. 把 `anima-role-ref-kv-v3.1.safetensors` 放到 `webui/models/Lora/`
+2. 启动 Forge Neo，日志出现以下两行即正常：
 
 ```
 [Anima RoleRefKV] SelfCrossAttention 已打补丁
