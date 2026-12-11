@@ -5196,7 +5196,8 @@ export class PoseViewerCore {
             this._applyBoneWorldDelta(foot, delta);
             this.skinnedMesh.updateMatrixWorld(true);
 
-            if (heel) {
+            const knee = worldKps[side === 'l' ? 'left_knee' : 'right_knee'];
+            if (heel || knee) {
                 const parentPos = foot.parent ? getPos(foot.parent) : null;
                 const alignedFootPos = getPos(foot);
                 const alignedToe = ball
@@ -5204,8 +5205,13 @@ export class PoseViewerCore {
                     : alignedFootPos.clone().add(new this.THREE.Vector3(0, 0, 1).applyQuaternion(foot.getWorldQuaternion(new this.THREE.Quaternion())));
                 const rollAxis = toe.clone().sub(ankle);
                 const currentPlaneRef = parentPos ? parentPos.clone().sub(alignedFootPos) : null;
-                const targetPlaneRef = heel.clone().sub(ankle);
-                if (rollAxis.lengthSq() > 1e-8 && currentPlaneRef?.lengthSq() > 1e-8 && targetPlaneRef.lengthSq() > 1e-8) {
+                // 两侧参考向量必须同方向：calf→ankle 是「朝上」，而 heel→ankle 的
+                // 反向量（ankle→heel）是「朝下」。以前这里直接拿 heel-ankle 当同侧参考，
+                // 符号跟小腿相反，roll 修正会整整翻 180°，脚掌朝上、脚趾反折。
+                const targetPlaneRef = knee
+                    ? knee.clone().sub(ankle)
+                    : (heel ? ankle.clone().sub(heel) : null);
+                if (rollAxis.lengthSq() > 1e-8 && currentPlaneRef?.lengthSq() > 1e-8 && targetPlaneRef?.lengthSq() > 1e-8) {
                     rollAxis.normalize();
                     const currentNormal = new this.THREE.Vector3().crossVectors(
                         alignedToe.clone().sub(alignedFootPos),
