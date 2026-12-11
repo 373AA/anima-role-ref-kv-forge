@@ -122,6 +122,7 @@ export async function openPoseStudio(opts = {}) {
   close.onclick = () => {
     if (i18n) i18n.destroyPoseI18n();
     try { if (widget && widget._morphBridge) widget._morphBridge.dispose(); } catch (err) { /* 忽略 */ }
+    try { if (widget && widget.viewer) widget.viewer.clearPassiveCharacters(); } catch (err) { /* 忽略 */ }
     mask.remove();
   };
 

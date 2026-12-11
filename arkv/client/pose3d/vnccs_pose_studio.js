@@ -11,6 +11,7 @@ import { HAND_PRESETS } from "./vnccs_hand_presets.js";
 import { importMixamoFBXAsPoses } from "./vnccs_mixamo_import.js";
 import { detectAndParseJSON, extractKeypointsFromImage, convertOpenPoseToPose, roundTripTest } from "./vnccs_openpose_import.js";
 import { MorphBridge } from "./morph_bridge.js?v=20261211-1";
+import { CharacterSceneManager } from "./character_scene.js?v=20261211-1";
 
 // Determine the extension's base URL dynamically to support varied directory names (e.g. ComfyUI_VNCCS_Utils or vnccs-utils)
 const EXTENSION_URL = new URL(".", import.meta.url).toString();
@@ -2941,6 +2942,9 @@ class PoseStudioWidget {
         this.managerBackBtn.addEventListener("click", () => this.setInterfaceMode("manager"));
         managerBackWrap.appendChild(this.managerBackBtn);
         leftPanel.appendChild(managerBackWrap);
+
+        // --- 角色（同场景）---
+        this.characterScene.buildSection(leftPanel);
 
         // --- MESH PARAMS SECTION ---
         const meshSection = this.createSection("Mesh Parameters", true);
@@ -7941,6 +7945,7 @@ class PoseStudioWidget {
                 if (this.viewer.isInitialized()) {
                     this.viewer.setPose(this.poses[this.activeTab] || {}, true);
                     this.updateRotationSliders();
+                    this.characterScene?.onSceneLoaded();
 
                     if (recenterViewport) {
                         this.applyCameraToViewer(true);
@@ -8243,6 +8248,22 @@ class PoseStudioWidget {
         this.genderBtns.female.classList.toggle("active", isFemale);
     }
 
+    /** 切换角色后把滑块/性别按钮刷成当前 meshParams（不触发重建） */
+    refreshMeshUI() {
+        if (this.sliders) {
+            for (const [key, info] of Object.entries(this.sliders)) {
+                if (key.startsWith('rot_')) continue;
+                if (!info?.def || this.meshParams[key] === undefined) continue;
+                info.slider.value = this.meshParams[key];
+                const value = this.meshParams[key];
+                info.label.innerText = key === 'age' ? Math.round(value) : Number(value).toFixed(2);
+            }
+        }
+        this.updateGenderUI();
+        this.updateGenderVisibility();
+        this.syncMeshProportionSlidersFromViewer?.();
+    }
+
     onMeshParamsChanged(changedKey = null) {
         if (changedKey === "age") {
             this.pendingAgeCameraFit = true;
@@ -8255,6 +8276,9 @@ class PoseStudioWidget {
                 widget.value = value;
             }
         }
+
+        // 体型改动同步到当前角色记录，切角色时才不会丢
+        this.characterScene?.syncActiveMesh();
 
         // Async Queue update
         this.pendingMeshUpdate = true;
@@ -8288,6 +8312,12 @@ class PoseStudioWidget {
         return this._morphEnabled !== false;
     }
 
+    /** 同场景多角色管理器（懒加载，createUI 时建立） */
+    get characterScene() {
+        if (!this._characterScene) this._characterScene = new CharacterSceneManager(this);
+        return this._characterScene;
+    }
+
     _ensureMorphBridge() {
         if (this._morphBridge && !this._morphBridge.isDisposed) return this._morphBridge;
         const bridge = new MorphBridge({
@@ -8317,11 +8347,11 @@ class PoseStudioWidget {
     }
 
     /** 把比例类滑块同步给 viewer（morph 会重刷骨骼静止位，必须带上这些参数） */
-    _syncMeshProportionsToViewer() {
+    _syncMeshProportionsToViewer(params = this.meshParams) {
         const viewer = this.viewer;
         if (!viewer) return;
         const num = (key, fallback) => {
-            const value = Number(this.meshParams?.[key]);
+            const value = Number(params?.[key]);
             return Number.isFinite(value) ? value : fallback;
         };
         viewer.headScale = num('head_size', 1);
@@ -8345,14 +8375,14 @@ class PoseStudioWidget {
         }
     }
 
-    /** 把当前 meshParams 在 worker 里解算，再就地更新几何 + 骨骼静止位 */
-    applyMorphParams() {
+    /** 把给定 meshParams 在 worker 里解算，再就地更新几何 + 骨骼静止位 */
+    applyMorphParams(params = this.meshParams, { sync = true } = {}) {
         const bridge = this._morphBridge;
         if (!bridge || bridge.isDisposed || !this.viewer) return this.loadModel(false);
-        this._syncMeshProportionsToViewer();
+        this._syncMeshProportionsToViewer(params);
         this._morphSeq = (this._morphSeq || 0) + 1;
         const seq = this._morphSeq;
-        return bridge.solve(this.meshParams).then((result) => {
+        return bridge.solve(params).then((result) => {
             if (!result || seq !== this._morphSeq) return false;
             if (!this.viewer.isInitialized()) return false;
             const ok = this.viewer.updateBodyVertices(
@@ -8367,6 +8397,7 @@ class PoseStudioWidget {
                 this._morphEnabled = false;
                 return this.loadModel(false);
             }
+            if (!sync) return true;
             this.updateRotationSliders();
             this.syncToNode();
             return true;
