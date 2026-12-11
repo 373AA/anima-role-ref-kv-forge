@@ -13,6 +13,7 @@ import { detectAndParseJSON, extractKeypointsFromImage, convertOpenPoseToPose, r
 import { MorphBridge } from "./morph_bridge.js?v=20261211-1";
 import { CharacterSceneManager } from "./character_scene.js?v=20261211-1";
 import { normalizeCaptureLens, computeSubjectSizeDistance } from "./animation.mjs?v=20261211.1";
+import { cameraStateToSkydomeRotation, cameraPromptToSkydomeRotation } from "./camera_control_utils.mjs?v=20261212.1";
 
 // Determine the extension's base URL dynamically to support varied directory names (e.g. ComfyUI_VNCCS_Utils or vnccs-utils)
 const EXTENSION_URL = new URL(".", import.meta.url).toString();
@@ -2538,7 +2539,10 @@ class PoseStudioWidget {
             prompt_template: "Draw character from image2\n<lighting>\n<user_prompt>",
             skin_type: "naked", // naked | naked_marks | dummy_white
             background_url: null,
-            interface_mode: "studio"
+            interface_mode: "studio",
+            // 方向天幕（上游 directional skydome）：彩色方向网格，跟着机位 yaw/pitch 转，
+            // 当光照方向参考用。默认关；开着的时候会一起进预览/导出图（与上游一致）。
+            directional_skydome_enabled: false
         };
 
         // Lighting settings (array of light configs)
@@ -2549,6 +2553,8 @@ class PoseStudioWidget {
 
         this.sliders = {};
         this.exportWidgets = {};
+        this._skydomePromptKey = "";
+        this._disposed = false;
         this.tabsContainer = null;
         this.tabsShell = null;
         this.tabScrollLeft = null;
@@ -2604,6 +2610,84 @@ class PoseStudioWidget {
         this._createPoseManager();
         this._setupFinalUI();
         this.applyInterfaceMode();
+        // 内核建天幕时默认可见，面板一建好就先按开关收掉，免得闪一下彩色网格
+        this.applyDirectionalSkydomeSetting();
+    }
+
+    /**
+     * 关面板时的真清理（第 10 项）：
+     * 摘文档/窗口级监听、停定时器、断观察器、放掉 WebGL 与 morph worker。
+     * 调用后这个实例就废了，挂载器会清掉缓存重新 build。
+     */
+    dispose() {
+        if (this._disposed) return;
+        this._disposed = true;
+
+        document.removeEventListener("pointerdown", this._boundTrackPoseStudioFocus, true);
+        document.removeEventListener("focusin", this._boundTrackPoseStudioFocus, true);
+        window.removeEventListener("keydown", this._boundHandleCaptureViewShortcut, true);
+        document.removeEventListener("pointerdown", this._boundHandleDocumentPointerDown);
+        document.removeEventListener("pointerup", this._boundHandleDocumentPointerUp);
+        document.removeEventListener("pointercancel", this._boundHandleDocumentPointerCancel);
+        document.removeEventListener("mousemove", this._boundRadarDragMove);
+        document.removeEventListener("mouseup", this._boundRadarDragUp);
+
+        for (const key of ["_toastTimer", "colorTimeout", "lightingQuickSyncTimeout", "lightingSyncTimeout", "resizeTimer"]) {
+            if (this[key]) {
+                clearTimeout(this[key]);
+                this[key] = null;
+            }
+        }
+
+        for (const key of ["_containerResizeObserver", "managerResizeObserver", "_tabResizeObserver", "libraryResizeObserver"]) {
+            if (this[key]) {
+                try { this[key].disconnect(); } catch (_) { /* 已经断过就算了 */ }
+                this[key] = null;
+            }
+        }
+
+        try { this._morphBridge?.dispose?.(); } catch (_) { /* worker 可能已经走了 */ }
+        this._morphBridge = null;
+        this._morphReady = false;
+
+        try { this.viewer?.clearPassiveCharacters?.(); } catch (_) { /* 同上 */ }
+        try { this.viewer?.dispose?.(); } catch (_) { /* WebGL 上下文可能已经丢了 */ }
+        this.viewer = null;
+
+        this._characterScene = null;
+        this.container = null;
+        this.leftPanel = null;
+        this.centerPanel = null;
+        this.rightSidebar = null;
+        this.managerPanel = null;
+    }
+
+    /** 节点 widget 查询（带一层按 names 缓存，第 10 项对上游） */
+    getNodeWidget(name) {
+        const widgets = this.node?.widgets || [];
+        if (
+            !this._nodeWidgetCache
+            || this._nodeWidgetCache.source !== widgets
+            || this._nodeWidgetCache.length !== widgets.length
+        ) {
+            this._nodeWidgetCache = {
+                source: widgets,
+                length: widgets.length,
+                byName: new Map(widgets.map(widget => [widget?.name, widget])),
+            };
+        }
+        return this._nodeWidgetCache.byName.get(name);
+    }
+
+    /** 往数值控件里写值：控件本身 + 旁边显示的数字一起刷（第 10 项对上游） */
+    setNumericControlValue(control, value) {
+        if (!control) return;
+        const next = Number(value);
+        if (!Number.isFinite(next)) return;
+        control.value = next;
+        if (control._vnccsValueSpan) {
+            control._vnccsValueSpan.innerText = next.toFixed(2);
+        }
     }
 
     _createLayout() {
@@ -3469,6 +3553,28 @@ class PoseStudioWidget {
         this.updateOverrideBtn();
         lightSection.content.appendChild(overrideBtn);
 
+        // 方向天幕开关（第 8 项）：彩色方向网格跟着镜头转，方便看打光方向
+        const skydomeRow = document.createElement("label");
+        skydomeRow.className = "vnccs-ps-field";
+        skydomeRow.style.cssText = "display:flex;align-items:flex-start;gap:10px;cursor:pointer;user-select:none;margin-bottom:12px;";
+
+        const skydomeCheckbox = document.createElement("input");
+        skydomeCheckbox.type = "checkbox";
+        skydomeCheckbox.style.marginTop = "2px";
+        skydomeCheckbox.checked = this.exportParams.directional_skydome_enabled === true;
+        skydomeCheckbox.onchange = () => {
+            this.exportParams.directional_skydome_enabled = skydomeCheckbox.checked;
+            this.applyDirectionalSkydomeSetting();
+            this.syncToNode(false);
+        };
+
+        const skydomeText = document.createElement("div");
+        skydomeText.innerHTML = "<strong>方向天幕</strong><div style='font-size:11px;color:var(--ps-text-muted);margin-top:4px;'>显示随镜头转的彩色方向网格（当光照方向参考用）。会一起出现在预览/导出图里，不吃这张图就关掉。</div>";
+
+        skydomeRow.appendChild(skydomeCheckbox);
+        skydomeRow.appendChild(skydomeText);
+        lightSection.content.appendChild(skydomeRow);
+
         const lightToolbar = document.createElement("div");
         lightToolbar.className = "vnccs-ps-light-header";
         lightToolbar.style.padding = "0 0 8px 0";
@@ -3899,17 +4005,15 @@ class PoseStudioWidget {
         ];
         if (snap && this.viewer.snapToCaptureCamera) this.viewer.snapToCaptureCamera(...args);
         else if (this.viewer.updateCaptureCamera) this.viewer.updateCaptureCamera(...args);
+
+        // 天幕始终对着机位方向（没开天幕时这里是空转，内部直接返回）
+        this.setSkydomeFromCameraAngles();
     }
 
     syncCameraWidgets() {
         for (const key of ['cam_zoom', 'cam_offset_x', 'cam_offset_y', 'cam_yaw_deg', 'cam_pitch_deg']) {
             const widget = this.exportWidgets[key];
-            if (widget) {
-                widget.value = this.exportParams[key];
-                if (widget._vnccsValueSpan) {
-                    widget._vnccsValueSpan.innerText = Number(this.exportParams[key] || 0).toFixed(2);
-                }
-            }
+            if (widget) this.setNumericControlValue(widget, this.exportParams[key]);
         }
         if (this.radarRedraw) this.radarRedraw();
     }
@@ -4003,6 +4107,56 @@ class PoseStudioWidget {
         this.applyCameraToViewer(true);
         this.syncToNode(true);
         return true;
+    }
+
+    // === 方向天幕（第 8 项）═════════════════════════════════════════════
+    // 上游是「另一个相机节点把机位描述文本塞进来，天幕按描述转」。
+    // Forge 这边没有那条文本链路，机位就是面板自己的数值 yaw/pitch，
+    // 所以先把数值换算成上游那套 azimuth/elevation，再走上游同一份换算式：
+    // 机位转多少度，天幕反向转多少度，画面里的彩色方向网格方向就稳住了。
+
+    /** 当前机位 → 天幕旋转（上游 cameraStateToSkydomeRotation 的形参单位） */
+    currentSkydomeRotation() {
+        // 上游把 azimuth 当「角色转向」用，天幕取反；我们这里是「镜头绕人偶转」，
+        // 要的是网格在屏幕里稳住不转，所以 azimuth 再取一次反，
+        // 合成后 yawDegrees = +cam_yaw_deg（实测偏航 90° 时天幕色相不变）。
+        return cameraStateToSkydomeRotation({
+            azimuth: -(Number(this.exportParams.cam_yaw_deg) || 0),
+            elevation: Number(this.exportParams.cam_pitch_deg) || 0,
+        });
+    }
+
+    /** 按面板机位角度转天幕；没开天幕时直接返回 */
+    setSkydomeFromCameraAngles({ force = false } = {}) {
+        if (this.exportParams.directional_skydome_enabled !== true) return false;
+        const rotation = this.currentSkydomeRotation();
+        const stateKey = `${rotation.yawDegrees}|${rotation.pitchDegrees}`;
+        if (!force && stateKey === this._skydomePromptKey) return false;
+        this._skydomePromptKey = stateKey;
+        this.viewer?.setDirectionalSkydomeOrientation?.(rotation.yawDegrees, rotation.pitchDegrees);
+        return true;
+    }
+
+    /** 上游接口：机位描述文本 → 天幕旋转（留着对上游行为，Forge 面板暂时没有文本来源） */
+    setSkydomeFromCameraPrompt(cameraPrompt, { force = false } = {}) {
+        if (this.exportParams.directional_skydome_enabled !== true) return false;
+        const rotation = cameraPromptToSkydomeRotation(String(cameraPrompt ?? ""));
+        const stateKey = `prompt:${rotation.yawDegrees}|${rotation.pitchDegrees}`;
+        if (!force && stateKey === this._skydomePromptKey) return false;
+        this._skydomePromptKey = stateKey;
+        this.viewer?.setDirectionalSkydomeOrientation?.(rotation.yawDegrees, rotation.pitchDegrees);
+        return true;
+    }
+
+    /** 开关拨动 / 载入人偶后调用：该显示就显示并转到位，该隐藏就归零 */
+    applyDirectionalSkydomeSetting() {
+        const enabled = this.exportParams.directional_skydome_enabled === true;
+        if (!enabled) {
+            this._skydomePromptKey = "";
+            this.viewer?.setDirectionalSkydomeOrientation?.(0, 0);
+        }
+        this.viewer?.setDirectionalSkydomeVisible?.(enabled);
+        if (enabled) this.setSkydomeFromCameraAngles({ force: true });
     }
 
     installCaptureViewShortcut() {
@@ -4515,16 +4669,18 @@ class PoseStudioWidget {
             updateFromMouse(e);
         });
 
-        document.addEventListener("mousemove", (e) => {
+        // 拖拽监听挂到具名成员上，dispose 时才摘得掉
+        this._boundRadarDragMove = (e) => {
             if (isDragging) updateFromMouse(e);
-        });
-
-        document.addEventListener("mouseup", () => {
+        };
+        this._boundRadarDragUp = () => {
             if (isDragging) {
                 isDragging = false;
                 this.syncToNode(false);
             }
-        });
+        };
+        document.addEventListener("mousemove", this._boundRadarDragMove);
+        document.addEventListener("mouseup", this._boundRadarDragUp);
 
         const draw = () => {
             // Clear
@@ -8224,7 +8380,9 @@ class PoseStudioWidget {
                 this._ensureMorphBridge();
 
                 // Apply lighting configuration
-                this.viewer.updateLights(this.lightParams);
+                this.viewer.updateLights(this.effectiveLights());
+                // 内核建天幕时默认是显示的，这里按开关收一次
+                this.applyDirectionalSkydomeSetting();
 
                 this.updateCaptureCameraPreview();
 
@@ -8488,15 +8646,16 @@ class PoseStudioWidget {
         this.lightListContainer.appendChild(addBtn);
     }
 
+    /** 实际参与渲染的灯光：勾了「保留原始光照」就只留一盏白光，其余照传 */
+    effectiveLights(lights = this.lightParams) {
+        return this.exportParams.keepOriginalLighting
+            ? [{ type: "ambient", color: "#ffffff", intensity: 1.0 }]
+            : lights;
+    }
+
     applyLighting() {
         if (this.viewer && this.viewer.isInitialized()) {
-            if (this.exportParams.keepOriginalLighting) {
-                // Override: Clean white render with 1.0 ambient only
-                this.viewer.updateLights([{ type: 'ambient', color: '#ffffff', intensity: 1.0 }]);
-            } else {
-                // Manual/User lights
-                this.viewer.updateLights(this.lightParams);
-            }
+            this.viewer.updateLights(this.effectiveLights());
         }
 
         // Lightweight sync for prompt/data (no capture) - Debounced to prevent UI lag during drag
@@ -8568,7 +8727,7 @@ class PoseStudioWidget {
 
         // Update node widgets
         for (const [key, value] of Object.entries(this.meshParams)) {
-            const widget = this.node.widgets?.find(w => w.name === key);
+            const widget = this.getNodeWidget(key);
             if (widget) {
                 widget.value = value;
             }
@@ -9175,6 +9334,7 @@ class PoseStudioWidget {
     }
 
     syncToNode(fullCapture = false, options = {}) {
+        if (this._disposed) return;
         if (this._isSyncing) return;
         this._isSyncing = true;
         const skipCapture = options.skipCapture === true || (options.skipCapture !== false && this.interfaceMode === "manager" && !fullCapture);
@@ -9500,6 +9660,8 @@ class PoseStudioWidget {
                 this.viewer.setKpFigureVisible(this.exportParams.debugShowSAMHelper !== false);
             }
             if (this.updateOverrideBtn) this.updateOverrideBtn();
+            // 恢复的 export 里可能开着天幕，按新参数收一次
+            this.applyDirectionalSkydomeSetting();
 
             if (data.poses && Array.isArray(data.poses)) {
                 this.poses = data.poses;
@@ -9521,7 +9683,7 @@ class PoseStudioWidget {
                 this.lightParams = data.lights;
                 this.refreshLightUI();
                 if (this.viewer) {
-                    this.viewer.updateLights(this.lightParams);
+                    this.viewer.updateLights(this.effectiveLights());
                 }
             }
 

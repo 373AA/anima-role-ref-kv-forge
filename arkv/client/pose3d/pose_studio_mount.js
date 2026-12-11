@@ -16,6 +16,7 @@ let i18n = null;
 let widget = null;
 
 async function build() {
+  if (widget && widget._disposed) widget = null;   // 上次关面板已经销毁，这里重建
   if (widget) return widget;
   const mod = await import(new URL('./vnccs_pose_studio.js', import.meta.url).href + '?t=' + Date.now());
   const Widget = window.__ArkPoseStudioWidget || mod.PoseStudioWidget;
@@ -121,8 +122,10 @@ export async function openPoseStudio(opts = {}) {
   ].join(';');
   close.onclick = () => {
     if (i18n) i18n.destroyPoseI18n();
-    try { if (widget && widget._morphBridge) widget._morphBridge.dispose(); } catch (err) { /* 忽略 */ }
-    try { if (widget && widget.viewer) widget.viewer.clearPassiveCharacters(); } catch (err) { /* 忽略 */ }
+    // 彻底销毁：监听 / 定时器 / 观察器 / WebGL / morph worker 全断掉，下次开面板重新 build
+    try { if (widget && typeof widget.dispose === 'function') widget.dispose(); } catch (err) { console.warn('[ARKV] Pose Studio 清理失败', err); }
+    widget = null;
+    if (window.__arkvPoseWidget === w) window.__arkvPoseWidget = null;
     mask.remove();
   };
 
