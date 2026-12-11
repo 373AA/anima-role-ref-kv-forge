@@ -29,6 +29,7 @@ _EXT_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 if _EXT_DIR not in sys.path:
     sys.path.insert(0, _EXT_DIR)
 
+from arkv import depth as arkv_depth  # noqa: E402
 from arkv import face_detect  # noqa: E402
 from arkv import gallery as arkv_gallery  # noqa: E402
 from arkv import recipe as arkv_recipe  # noqa: E402
@@ -60,6 +61,10 @@ STATE = {
     "role_headhair": None,
     "role_person": None,
     "role_view": 0,
+    # 姿势槽深度切换：原图 / 深度图 两份缓存，view 决定按钮文案与 KV 实际喂哪张
+    "pose_orig": None,
+    "pose_depth": None,
+    "pose_view": "orig",
 }
 
 _PATCHED = {"done": False}
@@ -436,7 +441,10 @@ def _summary_text():
     for slot, label in (("role", "人像"), ("pose", "姿势"), ("costume", "服装")):
         item = sel.get(slot) or {}
         if item.get("name"):
-            tag = "（深度）" if item.get("selected_view") == "depth" else ""
+            is_depth = item.get("selected_view") == "depth" or (
+                slot == "pose" and STATE.get("pose_view") == "depth"
+            )
+            tag = "（深度）" if is_depth else ""
             parts.append(f"{label}：{item['name']}{tag}")
     return " ／ ".join(parts) if parts else "未选择图库素材"
 
@@ -689,13 +697,94 @@ def _toggle_role_image():
     return gr.update(value=img), gr.update(value=f"当前显示：{label}")
 
 
+_DEPTH_LABEL_OFF = "🔄 切深度图"
+_DEPTH_LABEL_ON = "🔄 回原图"
+
+
+def _reset_pose_depth():
+    """槽位换图/清空时丢掉深度缓存，按钮回默认态。"""
+    STATE["pose_orig"] = None
+    STATE["pose_depth"] = None
+    STATE["pose_view"] = "orig"
+
+
+def _pose_depth_btn():
+    label = _DEPTH_LABEL_ON if STATE.get("pose_view") == "depth" else _DEPTH_LABEL_OFF
+    return gr.update(value=label)
+
+
 def _apply_pose():
     STATE["_pose_applying"] = True
-    return _apply_image_slot("pose")
+    _reset_pose_depth()
+    img, msg = _apply_image_slot("pose")
+    # 图库选的是深度视图：槽里已经是深度图，原图从素材 full 拿，按钮直接显示「回原图」
+    item = (arkv_gallery.STATE.get("selected") or {}).get("pose") or {}
+    if item.get("selected_view") == "depth":
+        full = arkv_gallery.abs_path(item.get("full") or item.get("thumb"))
+        if full and os.path.isfile(full):
+            try:
+                STATE["pose_orig"] = Image.open(full).convert("RGB")
+                STATE["pose_depth"] = _slot_image("pose")
+                STATE["pose_view"] = "depth"
+            except Exception as exc:
+                log(f"图库深度视图回填失败：{exc}")
+    return img, msg, _pose_depth_btn()
+
+
+def _toggle_pose_depth(value, keep_bg):
+    """姿势槽 原图 ↔ 深度图；槽里显示哪张，KV 就喂哪张。"""
+    img = _coerce_image(value)
+    if img is None:
+        return gr.update(), gr.update(), gr.update(value="姿势槽是空的，先放一张图")
+
+    if STATE.get("pose_view") == "depth":
+        orig = STATE.get("pose_orig")
+        if orig is None:
+            return gr.update(), gr.update(), gr.update(value="原图没留住，重新放一次图再切")
+        STATE["pose_view"] = "orig"
+        STATE["_pose_applying"] = True
+        return gr.update(value=orig), gr.update(value=_DEPTH_LABEL_OFF), gr.update(
+            value="已切回原图（KV 用原图）"
+        )
+
+    item = (arkv_gallery.STATE.get("selected") or {}).get("pose") or {}
+    depth_img = None
+    note = ""
+    from_gallery = False
+
+    # 图库素材自带 depth → 直接读，不跑模型
+    rel = item.get("full_depth")
+    if rel:
+        path = arkv_gallery.abs_path(rel)
+        if path and os.path.isfile(path):
+            try:
+                depth_img = Image.open(path).convert("RGB")
+                note = "图库自带深度图"
+                from_gallery = True
+            except Exception as exc:
+                log(f"读图库深度图失败：{exc}")
+
+    if depth_img is None:
+        try:
+            depth_img, note = arkv_depth.estimate(img, keep_bg=bool(keep_bg))
+        except Exception as exc:
+            traceback.print_exc()
+            return gr.update(), gr.update(), gr.update(value=f"❌ 深度图生成失败：{exc}")
+
+    STATE["pose_orig"] = img
+    STATE["pose_depth"] = depth_img
+    STATE["pose_view"] = "depth"
+    STATE["_pose_applying"] = True
+    src = "（图库素材自带，没跑模型）" if from_gallery else f"（{note}）"
+    return gr.update(value=depth_img), gr.update(value=_DEPTH_LABEL_ON), gr.update(
+        value=f"已切到深度图{src}｜KV 用这张，再点一次回原图"
+    )
 
 
 def _on_pose_changed(value):
-    return _on_slot_changed("pose", "_pose_applying", value)
+    if not STATE.get("_pose_applying", False) and _coerce_image(value) is not None:
+        _reset_pose_depth()
+    return _on_slot_changed("pose", "_pose_applying", value), _pose_depth_btn()
 
 
 def _apply_costume():
@@ -724,7 +813,8 @@ def _clear_role():
 
 
 def _clear_pose():
-    return _clear_slot("pose")
+    _reset_pose_depth()
+    return _clear_slot("pose"), _pose_depth_btn()
 
 
 def _costume_changed(text):
@@ -832,6 +922,13 @@ class Script(scripts.Script):
                     with gr.Row():
                         pose_btn = gr.Button("🎨 从图库选姿势", scale=1)
                         pose3d_btn = gr.Button("🧍 3D 摆姿势", scale=1)
+                    # 深度切换：槽里显示哪张，KV 就喂哪张（图库素材自带 depth 时直接读，不跑模型）
+                    depth_btn = gr.Button(_DEPTH_LABEL_OFF, elem_id="arkv_pose_depth_btn")
+                    depth_bg = gr.Checkbox(
+                        value=False,
+                        label="深度连背景一起算（默认只算人物、背景压黑）",
+                        elem_id="arkv_depth_bg",
+                    )
                     # 开关：姿势槽换图时自动把图送进 Pose Studio 摆姿势（关掉就只留手动按钮）
                     pose3d_auto = gr.Checkbox(
                         value=True,
@@ -877,8 +974,9 @@ class Script(scripts.Script):
         costume_btn.click(None, [], [], js="() => { window.arkvOpenGallery('costume'); }")
 
         apply_role.click(_apply_role, [], [ref_image, recipe_text])
-        apply_pose.click(_apply_pose, [], [pose_image, recipe_text])
+        apply_pose.click(_apply_pose, [], [pose_image, recipe_text, depth_btn])
         apply_costume.click(_apply_costume, [], [costume_text, recipe_text])
+        depth_btn.click(_toggle_pose_depth, [pose_image, depth_bg], [pose_image, depth_btn, status])
         face_btn.click(_extract_role_bbox, [ref_image, face_model], [ref_image, recipe_text])
         face_seg_btn.click(_extract_role_face_seg, [ref_image, face_seg_model], [ref_image, recipe_text])
         head_btn.click(_extract_role_headhair, [ref_image, head_model], [ref_image, recipe_text])
@@ -888,9 +986,9 @@ class Script(scripts.Script):
         # 三槽可任意单独/组合使用：清空即关闭该槽，不让之前的选中粘住
         try:
             ref_image.clear(_clear_role, [], [recipe_text])
-            pose_image.clear(_clear_pose, [], [recipe_text])
+            pose_image.clear(_clear_pose, [], [recipe_text, depth_btn])
             ref_image.change(_on_role_changed, [], [recipe_text])
-            pose_image.change(_on_pose_changed, [], [recipe_text])
+            pose_image.change(_on_pose_changed, [], [recipe_text, depth_btn])
             log("已绑定 人像/姿势 槽的清除与换图事件")
         except Exception as exc:
             log(f"绑定 Image 事件失败（不影响生成）：{exc}")

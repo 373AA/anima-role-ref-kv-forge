@@ -130,6 +130,12 @@
       hide();
       return;
     }
+    // 「切深度图 / 回原图」换上的图：既不算外部图，也不该自动送进 3D 解析
+    if (Date.now() < (window.__arkvDepthSwapUntil || 0)) {
+      studioSrc = src;
+      hide();
+      return;
+    }
     if (src === studioSrc || src === dismissedSrc) {
       hide();
       return;
@@ -160,6 +166,19 @@
 
     show();
   }
+
+  /* 「切深度图 / 回原图」按钮：点击时开一个 30 秒静默窗，
+   * 让随后换上的图不被当成外部图（不弹提示、不自动进 3D）。 */
+  document.addEventListener(
+    "click",
+    function (e) {
+      var t = e.target;
+      if (t && t.closest && t.closest("#arkv_pose_depth_btn")) {
+        window.__arkvDepthSwapUntil = Date.now() + 30000;
+      }
+    },
+    true
+  );
 
   setInterval(tick, 700);
   if (document.readyState === "loading") {

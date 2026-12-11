@@ -515,3 +515,127 @@
   window.arkvOpenGallery = open;
   window.arkvCloseGallery = close;
 })();
+
+/* 图槽工具栏（上传 / 摄像头 / 剪贴板）的悬停说明
+ *
+ * 这三个按钮由 Gradio 的 Image 组件渲染，只有英文 aria-label、没有可见提示；
+ * 而且组件重渲染会重建节点，所以这里用定时重扫补 data-arkv-tip，再用一张深色小卡显示。
+ * 之所以写在选图器文件里：javascript/ 下的 loader 带 mtime 版本号，改它要重启 Forge，
+ * 而本文件是走 /arkv/gallery/client.js 路由（no-store）发出的，改完刷新页面即可生效。
+ */
+(function () {
+  if (window.__arkvImgTipsLoaded) return;
+  window.__arkvImgTipsLoaded = true;
+
+  var TIPS = {
+    "Upload file": "上传本地图片 · 也能直接把图拖进来",
+    "Capture from camera": "调用摄像头拍一张",
+    "Paste from clipboard": "粘贴剪贴板里的图 · Ctrl+V 也行",
+    "上传文件": "上传本地图片 · 也能直接把图拖进来",
+    "从摄像头拍摄": "调用摄像头拍一张",
+    "从剪贴板粘贴": "粘贴剪贴板里的图 · Ctrl+V 也行"
+  };
+
+  var card = null;
+  var current = null;
+  var timer = 0;
+
+  function ensureCard() {
+    if (card && document.body.contains(card)) return card;
+    card = document.createElement("div");
+    card.id = "arkv-tipcard";
+    card.style.cssText = [
+      "position:fixed", "z-index:2147483000", "pointer-events:none",
+      "max-width:260px", "padding:6px 10px", "border-radius:8px",
+      "background:rgba(16,20,27,.96)", "border:1px solid rgba(120,170,255,.28)",
+      "color:#cfd6e4", "font-size:12px", "line-height:1.5",
+      "box-shadow:0 6px 18px rgba(0,0,0,.45)", "opacity:0",
+      "transform:translateY(2px)", "transition:opacity .12s ease, transform .12s ease"
+    ].join(";");
+    document.body.appendChild(card);
+    return card;
+  }
+
+  function show(target) {
+    var text = target.getAttribute("data-arkv-tip");
+    if (!text) return;
+    var el = ensureCard();
+    el.textContent = text;
+    current = target;
+    // 原生 title 会跟自定义卡叠在一起，先摘掉
+    if (target.hasAttribute("title")) target.removeAttribute("title");
+    var r = target.getBoundingClientRect();
+    el.style.opacity = "0";
+    el.style.left = "-9999px";
+    el.style.top = "0px";
+    var w = el.offsetWidth;
+    var h = el.offsetHeight;
+    var left = Math.min(Math.max(8, r.left + r.width / 2 - w / 2), window.innerWidth - w - 8);
+    var top = r.top - h - 8;
+    if (top < 8) top = Math.min(r.bottom + 8, window.innerHeight - h - 8);
+    el.style.left = left + "px";
+    el.style.top = top + "px";
+    el.style.opacity = "1";
+    el.style.transform = "translateY(0)";
+  }
+
+  function hide() {
+    current = null;
+    if (card) card.style.opacity = "0";
+  }
+
+  function scan() {
+    var hosts = document.querySelectorAll(".arkv-slot");
+    for (var i = 0; i < hosts.length; i++) {
+      var btns = hosts[i].querySelectorAll("button");
+      for (var j = 0; j < btns.length; j++) {
+        var b = btns[j];
+        if (b.getAttribute("data-arkv-tip")) continue;
+        var key = (b.getAttribute("aria-label") || b.getAttribute("title") || "").trim();
+        if (TIPS[key]) b.setAttribute("data-arkv-tip", TIPS[key]);
+      }
+    }
+  }
+
+  document.addEventListener(
+    "mouseover",
+    function (ev) {
+      var t = ev.target;
+      if (!t || !t.closest) return;
+      var host = t.closest("[data-arkv-tip]");
+      if (!host) {
+        hide();
+        return;
+      }
+      if (host === current) return;
+      clearTimeout(timer);
+      timer = setTimeout(function () {
+        show(host);
+      }, 120);
+    },
+    true
+  );
+
+  document.addEventListener(
+    "mouseout",
+    function (ev) {
+      var t = ev.target;
+      if (!t || !t.closest) return;
+      var host = t.closest("[data-arkv-tip]");
+      if (!host) return;
+      if (ev.relatedTarget && host.contains(ev.relatedTarget)) return;
+      clearTimeout(timer);
+      hide();
+    },
+    true
+  );
+
+  window.addEventListener("scroll", hide, true);
+  window.addEventListener("resize", hide);
+
+  scan();
+  setInterval(scan, 800);
+  if (document.readyState === "loading") {
+    document.addEventListener("DOMContentLoaded", scan, { once: true });
+  }
+})();
