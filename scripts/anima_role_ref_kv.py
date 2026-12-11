@@ -12,6 +12,7 @@
 """
 
 import contextlib
+import hashlib
 import os
 import sys
 import traceback
@@ -65,6 +66,9 @@ STATE = {
     "pose_orig": None,
     "pose_depth": None,
     "pose_view": "orig",
+    "pose_depth_sig": None,
+    # 参考 KV 自检：哪一路出现了 NaN/Inf（"人像"/"姿势"），用于给界面提示
+    "kv_bad": None,
 }
 
 _PATCHED = {"done": False}
@@ -706,6 +710,28 @@ def _reset_pose_depth():
     STATE["pose_orig"] = None
     STATE["pose_depth"] = None
     STATE["pose_view"] = "orig"
+    STATE["pose_depth_sig"] = None
+
+
+def _img_sig(img):
+    """64×64 灰度指纹：判断槽里这张图是不是当初那张深度图。"""
+    if img is None:
+        return None
+    try:
+        small = img.convert("RGB").resize((64, 64), Image.Resampling.BILINEAR)
+        return hashlib.sha1(small.tobytes()).hexdigest()
+    except Exception:
+        return None
+
+
+def _pose_depth_stale(img):
+    """深度态是否已经作废：槽里显示的图不是当初切出来的那张深度图。"""
+    if STATE.get("pose_view") != "depth":
+        return False
+    sig = STATE.get("pose_depth_sig")
+    if not sig:
+        return True
+    return _img_sig(img) != sig
 
 
 def _pose_depth_btn():
@@ -725,6 +751,7 @@ def _apply_pose():
             try:
                 STATE["pose_orig"] = Image.open(full).convert("RGB")
                 STATE["pose_depth"] = _slot_image("pose")
+                STATE["pose_depth_sig"] = _img_sig(STATE["pose_depth"])
                 STATE["pose_view"] = "depth"
             except Exception as exc:
                 log(f"图库深度视图回填失败：{exc}")
@@ -742,6 +769,7 @@ def _toggle_pose_depth(value, keep_bg):
         if orig is None:
             return gr.update(), gr.update(), gr.update(value="原图没留住，重新放一次图再切")
         STATE["pose_view"] = "orig"
+        STATE["pose_depth_sig"] = None
         STATE["_pose_applying"] = True
         return gr.update(value=orig), gr.update(value=_DEPTH_LABEL_OFF), gr.update(
             value="已切回原图（KV 用原图）"
@@ -773,6 +801,7 @@ def _toggle_pose_depth(value, keep_bg):
 
     STATE["pose_orig"] = img
     STATE["pose_depth"] = depth_img
+    STATE["pose_depth_sig"] = _img_sig(depth_img)
     STATE["pose_view"] = "depth"
     STATE["_pose_applying"] = True
     src = "（图库素材自带，没跑模型）" if from_gallery else f"（{note}）"
@@ -782,8 +811,13 @@ def _toggle_pose_depth(value, keep_bg):
 
 
 def _on_pose_changed(value):
-    if not STATE.get("_pose_applying", False) and _coerce_image(value) is not None:
-        _reset_pose_depth()
+    img = _coerce_image(value)
+    if img is not None:
+        # 3D 回填 / 手动换图都可能不走 _pose_applying 标记，用指纹判定深度态是否作废
+        if _pose_depth_stale(img) or not STATE.get("_pose_applying", False):
+            if STATE.get("pose_view") == "depth":
+                log("姿势槽换了新图，深度态作废，按钮回默认")
+            _reset_pose_depth()
     return _on_slot_changed("pose", "_pose_applying", value), _pose_depth_btn()
 
 
@@ -1003,7 +1037,7 @@ class Script(scripts.Script):
     def process(self, p, enabled, ref_image, pose_image, adapter, strength, megapixels, status,
                 style, costume_text, recipe_text):
         log(f"process 开始 enabled={enabled} 遗留hooks={len(STATE.get('hooks') or [])} 遗留ref_kv={STATE.get('ref_kv') is not None}")
-        STATE.update(enabled=False, ref_kv=None, message="")
+        STATE.update(enabled=False, ref_kv=None, message="", kv_bad=None)
         net = get_anima_net()
         if net is not None:
             restore_lora(net)
@@ -1093,6 +1127,65 @@ def _merge_ref_kv(role_kv, pose_kv, pose_depth):
     return merged
 
 
+def _kv_bad_block(kv):
+    """参考 KV 里出现 NaN/Inf 时返回第一个出问题的 block 号，否则 None。
+
+    参考前向是在「显存刚好够用」时跑的，一旦被别的进程挤爆（Forge 多开、
+    3D 服务、别的扩展），捕获到的 k/v 会变成 NaN：注意力全是 NaN → 出图纯黑。
+    这里先验一遍，把静默黑图变成可见的排查信息。
+    """
+    if kv is None:
+        return None
+    for i, item in enumerate(kv):
+        if item is None:
+            continue
+        for t in item:
+            if t is not None and not torch.isfinite(t).all():
+                return i
+    return None
+
+
+def _vram_note():
+    try:
+        if torch.cuda.is_available():
+            free, total = torch.cuda.mem_get_info()
+            return f"显存 {free / 1024 ** 3:.1f}/{total / 1024 ** 3:.1f} GB"
+    except Exception:
+        pass
+    return "显存信息不可用"
+
+
+def _build_kv_checked(label, net, latent, empty, target_tokens, *, pose):
+    """构建参考 KV；出现 NaN/Inf 就清一次缓存重算，仍坏则放弃这一路。"""
+    if latent is None:
+        return None
+    kv = build_ref_kv(net, latent, empty, target_tokens, pose=pose)
+    bad = _kv_bad_block(kv)
+    if bad is None:
+        return kv
+
+    log(f"{label}参考 KV 出现 NaN/Inf（第 {bad} 块，{_vram_note()}），清缓存重算一次")
+    try:
+        torch.cuda.empty_cache()
+    except Exception:
+        pass
+    from backend import memory_management
+    try:
+        memory_management.load_model_gpu(shared.sd_model.forge_objects.unet)
+    except Exception as exc:
+        log(f"重算前重新加载模型失败（继续尝试）：{exc}")
+
+    kv = build_ref_kv(net, latent, empty, target_tokens, pose=pose)
+    bad = _kv_bad_block(kv)
+    if bad is None:
+        log(f"{label}参考 KV 重算正常（{_vram_note()}）")
+        return kv
+
+    STATE["kv_bad"] = label
+    log(f"{label}参考 KV 仍是 NaN/Inf（第 {bad} 块，{_vram_note()}），本次跳过该路参考")
+    return None
+
+
 def _run_core(p, net, ref_image, pose_image, adapter, strength, megapixels):
     if net is None:
         STATE["message"] = "当前模型不是 Anima，跳过"
@@ -1107,6 +1200,11 @@ def _run_core(p, net, ref_image, pose_image, adapter, strength, megapixels):
         STATE["message"] = "未注入 KV：两个图槽都为空，仅服装/画风走提示词"
         log(STATE["message"])
         return
+
+    # 深度态兜底：槽里已经是别的图（3D 回填 / 手动换图但事件没到），按键状态作废
+    if pose_image is not None and _pose_depth_stale(pose_image):
+        log("出图前发现深度态已作废（槽里不是那张深度图），按当前图喂 KV")
+        _reset_pose_depth()
 
     _patch_attention()
     bind_indices(net)
@@ -1134,13 +1232,18 @@ def _run_core(p, net, ref_image, pose_image, adapter, strength, megapixels):
     target_tokens = (p.height // 16, p.width // 16) if hasattr(p, "height") else (76, 52)
 
     role_kv = (
-        build_ref_kv(net, role_latent, empty, target_tokens, pose=False)
+        _build_kv_checked("人像", net, role_latent, empty, target_tokens, pose=False)
         if role_latent is not None else None
     )
     pose_kv = (
-        build_ref_kv(net, pose_latent, empty, target_tokens, pose=True)
+        _build_kv_checked("姿势", net, pose_latent, empty, target_tokens, pose=True)
         if pose_latent is not None else None
     )
+
+    if role_latent is not None and pose_latent is not None and role_kv is None and pose_kv is None:
+        STATE["message"] = "参考 KV 全是 NaN/Inf，已跳过注入（多半是显存被挤爆，可关闭多余的 Forge / 3D 服务后重试）"
+        log(STATE["message"])
+        return
 
     pose_depth = _pose_block_depth(len(pose_kv) if pose_kv is not None else 0)
     ref_kv = _merge_ref_kv(role_kv, pose_kv, pose_depth)
