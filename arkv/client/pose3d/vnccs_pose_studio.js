@@ -12,6 +12,7 @@ import { importMixamoFBXAsPoses } from "./vnccs_mixamo_import.js";
 import { detectAndParseJSON, extractKeypointsFromImage, convertOpenPoseToPose, roundTripTest } from "./vnccs_openpose_import.js";
 import { MorphBridge } from "./morph_bridge.js?v=20261211-1";
 import { CharacterSceneManager } from "./character_scene.js?v=20261211-1";
+import { normalizeCaptureLens, computeSubjectSizeDistance } from "./animation.mjs?v=20261211.1";
 
 // Determine the extension's base URL dynamically to support varied directory names (e.g. ComfyUI_VNCCS_Utils or vnccs-utils)
 const EXTENSION_URL = new URL(".", import.meta.url).toString();
@@ -2518,6 +2519,11 @@ class PoseStudioWidget {
             cam_offset_y: 0,
             cam_yaw_deg: 0,
             cam_pitch_deg: 0,
+            // 捕获镜头（上游 capture lens）：视场角 + 相机距离，改 FOV 时可按比例挪距离保持主体大小
+            cam_fov_deg: 30,
+            cam_distance: 45,
+            cam_maintain_subject_size: false,
+            cam_view: null,
             output_mode: "LIST",
             grid_columns: 2,
             bg_color: [255, 255, 255],
@@ -3175,6 +3181,9 @@ class PoseStudioWidget {
         const zoomField = this.createSliderField("Zoom", "cam_zoom", 0.1, 7.0, 0.01, 1.0, this.exportParams, true);
         camSection.content.appendChild(zoomField);
 
+        // 捕获镜头：FOV / 相机距离 / 保持主体大小 / 对齐当前视角 / 重置相机
+        this.createCaptureLensControls(camSection);
+
         this.createCameraRadar(camSection);
         leftPanel.appendChild(camSection.el);
 
@@ -3596,7 +3605,11 @@ class PoseStudioWidget {
             offset_y: this.exportParams.cam_offset_y,
             zoom: this.exportParams.cam_zoom,
             yaw_deg: this.exportParams.cam_yaw_deg || 0,
-            pitch_deg: this.exportParams.cam_pitch_deg || 0
+            pitch_deg: this.exportParams.cam_pitch_deg || 0,
+            fov_deg: this.exportParams.cam_fov_deg,
+            distance: this.exportParams.cam_distance,
+            maintain_subject_size: this.exportParams.cam_maintain_subject_size === true,
+            ...(this.exportParams.cam_view ? { view: this.exportParams.cam_view } : {})
         };
     }
 
@@ -3871,6 +3884,10 @@ class PoseStudioWidget {
 
     applyCameraToViewer(snap = true) {
         if (!this.viewer) return;
+        // 镜头参数（FOV/距离/对齐视角）要先塞给内核，updateCaptureCamera 才会按它算
+        if (this.viewer.setCaptureLens) {
+            this.viewer.setCaptureLens(this.currentCaptureLens());
+        }
         const args = [
             this.exportParams.view_width,
             this.exportParams.view_height,
@@ -3909,6 +3926,185 @@ class PoseStudioWidget {
         this._samCamStoredParams = null;
         this._samCamStoredProjectionFrame = null;
         this._updateSAMCameraBanner();
+    }
+
+    // === 捕获镜头（第 7 项）＝＝＝＝＝＝＝＝＝＝＝＝＝＝＝＝＝＝＝＝＝＝＝＝＝
+
+    currentCaptureLens() {
+        return normalizeCaptureLens({
+            fov_deg: this.exportParams.cam_fov_deg,
+            distance: this.exportParams.cam_distance,
+            maintain_subject_size: this.exportParams.cam_maintain_subject_size,
+            view: this.exportParams.cam_view,
+        });
+    }
+
+    setExportCaptureLens(source) {
+        const lens = normalizeCaptureLens(source);
+        this.exportParams.cam_fov_deg = lens.fov_deg;
+        this.exportParams.cam_distance = lens.distance;
+        this.exportParams.cam_maintain_subject_size = lens.maintain_subject_size;
+        this.exportParams.cam_view = lens.view;
+        return lens;
+    }
+
+    /** 勾了「保持主体大小」时，改 FOV 自动挪距离，主体在画面里的大小不变 */
+    applySubjectSizeDistance(previousFov) {
+        if (this.exportParams.cam_maintain_subject_size !== true) {
+            this._subjectSizeAnchor = null;
+            return;
+        }
+        const anchor = this._subjectSizeAnchor;
+        const base = anchor && anchor.fov_deg === previousFov && anchor.distance === this.exportParams.cam_distance
+            ? anchor.base
+            : normalizeCaptureLens({ fov_deg: previousFov, distance: this.exportParams.cam_distance });
+        const fov = normalizeCaptureLens({ fov_deg: this.exportParams.cam_fov_deg }).fov_deg;
+        const distance = computeSubjectSizeDistance(base.distance, base.fov_deg, fov);
+        this.exportParams.cam_fov_deg = fov;
+        this.exportParams.cam_distance = distance;
+        this._subjectSizeAnchor = { base, fov_deg: fov, distance };
+    }
+
+    /** 把编辑器当前视角抄给捕获相机（Ctrl+Shift+F） */
+    alignCaptureCameraToView() {
+        if (!this.viewer?.computeCaptureViewFromEditor) return false;
+        const aligned = this.viewer.computeCaptureViewFromEditor(
+            (this.exportParams.view_width || 1024) / (this.exportParams.view_height || 1024),
+        );
+        if (!aligned) return false;
+        this.viewer.recordState?.();
+        this.setExportCaptureLens({ ...this.currentCaptureLens(), ...aligned });
+        if (this.viewer.captureViewAngles) {
+            const angles = this.viewer.captureViewAngles(aligned.view);
+            this.exportParams.cam_yaw_deg = angles.yaw_deg;
+            this.exportParams.cam_pitch_deg = angles.pitch_deg;
+        }
+        this.syncCameraWidgets();
+        this._syncCaptureLensWidgets?.();
+        this._subjectSizeAnchor = null;
+        this.persistActivePoseCameraParams();
+        this.applyCameraToViewer(false);
+        this.syncToNode(true);
+        this._toast("已把当前视角设为捕获相机");
+        return true;
+    }
+
+    /** 相机回到默认：Yaw 0 / Pitch 0 / FOV 30 / 距离 45 */
+    resetCaptureCamera() {
+        this.viewer?.recordState?.();
+        this.clearSAMCameraMode();
+        this.exportParams.cam_yaw_deg = 0;
+        this.exportParams.cam_pitch_deg = 0;
+        this.setExportCaptureLens({});
+        this._subjectSizeAnchor = null;
+        this.persistActivePoseCameraParams();
+        this.syncCameraWidgets();
+        this._syncCaptureLensWidgets?.();
+        this.applyCameraToViewer(true);
+        this.syncToNode(true);
+        return true;
+    }
+
+    installCaptureViewShortcut() {
+        if (this._captureShortcutInstalled) return;
+        this._captureShortcutInstalled = true;
+        this._boundTrackPoseStudioFocus = (event) => {
+            this._poseStudioHasFocus = !!this.container?.contains(event.target);
+        };
+        this._boundHandleCaptureViewShortcut = (event) => this.handleCaptureViewShortcut(event);
+        document.addEventListener("pointerdown", this._boundTrackPoseStudioFocus, true);
+        document.addEventListener("focusin", this._boundTrackPoseStudioFocus, true);
+        window.addEventListener("keydown", this._boundHandleCaptureViewShortcut, true);
+    }
+
+    handleCaptureViewShortcut(event) {
+        if (!event.ctrlKey || !event.shiftKey || event.altKey || event.metaKey) return false;
+        if (event.code !== "KeyF" && String(event.key || "").toLowerCase() !== "f") return false;
+        if (!this._poseStudioHasFocus || this._disposed) return false;
+        if (!this.container?.isConnected) return false;
+        if (event.target?.matches?.("input, select, textarea, [contenteditable='true']")) return false;
+        event.preventDefault();
+        event.stopImmediatePropagation();
+        this.alignCaptureCameraToView();
+        return true;
+    }
+
+    /** 相机栏里的「捕获镜头」控件：FOV / 距离 / 保持主体大小 / 对齐视角 / 重置 */
+    createCaptureLensControls(section) {
+        const fovField = this.createSliderField("视场角 FOV", "cam_fov_deg", 15, 75, 0.1, 30, this.exportParams, true);
+        const fovSlider = fovField.querySelector("input[type=range]");
+        if (fovSlider) {
+            let previous = Number(this.exportParams.cam_fov_deg) || 30;
+            fovSlider.addEventListener("input", () => {
+                this.exportParams.cam_fov_deg = parseFloat(fovSlider.value);
+                this.applySubjectSizeDistance(previous);
+                previous = this.exportParams.cam_fov_deg;
+                this._syncCaptureLensWidgets?.();
+                this.applyCameraToViewer(true);
+                this.persistActivePoseCameraParams();
+            });
+        }
+        section.content.appendChild(fovField);
+
+        const distField = this.createSliderField("相机距离", "cam_distance", 10, 250, 0.1, 45, this.exportParams, true);
+        section.content.appendChild(distField);
+
+        const maintainField = document.createElement("label");
+        maintainField.className = "vnccs-ps-field vnccs-ps-checkbox-field";
+        maintainField.title = "改 FOV 时自动挪相机距离，主体大小不变、只改变透视";
+        const maintainCheckbox = document.createElement("input");
+        maintainCheckbox.type = "checkbox";
+        maintainCheckbox.checked = this.exportParams.cam_maintain_subject_size === true;
+        const maintainLabel = document.createElement("span");
+        maintainLabel.className = "vnccs-ps-label";
+        maintainLabel.innerText = "保持主体大小";
+        maintainCheckbox.addEventListener("change", () => {
+            this.viewer?.recordState?.();
+            this.exportParams.cam_maintain_subject_size = maintainCheckbox.checked;
+            this._subjectSizeAnchor = null;
+            this.persistActivePoseCameraParams();
+            this.syncToNode(false, { skipCapture: true });
+        });
+        maintainField.append(maintainCheckbox, maintainLabel);
+        section.content.appendChild(maintainField);
+
+        const viewRow = document.createElement("div");
+        viewRow.className = "vnccs-ps-row";
+        const alignBtn = document.createElement("button");
+        alignBtn.className = "vnccs-ps-btn";
+        alignBtn.type = "button";
+        alignBtn.innerText = "对齐当前视角";
+        alignBtn.title = "把编辑器当前视角（位置/朝向/FOV/缩放）抄给捕获相机（Ctrl+Shift+F）";
+        alignBtn.addEventListener("click", () => this.alignCaptureCameraToView());
+        const resetBtn = document.createElement("button");
+        resetBtn.className = "vnccs-ps-btn";
+        resetBtn.type = "button";
+        resetBtn.innerText = "重置相机";
+        resetBtn.title = "相机回到 Yaw 0 / Pitch 0 / FOV 30 / 距离 45";
+        resetBtn.addEventListener("click", () => this.resetCaptureCamera());
+        viewRow.append(alignBtn, resetBtn);
+        section.content.appendChild(viewRow);
+
+        this._captureLensWidgets = {
+            fov: fovSlider,
+            distance: distField.querySelector("input[type=range]"),
+            maintain: maintainCheckbox,
+        };
+        this._syncCaptureLensWidgets = () => {
+            const lens = this.currentCaptureLens();
+            const widgets = this._captureLensWidgets || {};
+            if (widgets.fov) {
+                widgets.fov.value = lens.fov_deg;
+                if (widgets.fov._vnccsValueSpan) widgets.fov._vnccsValueSpan.innerText = lens.fov_deg.toFixed(2);
+            }
+            if (widgets.distance) {
+                widgets.distance.value = lens.distance;
+                if (widgets.distance._vnccsValueSpan) widgets.distance._vnccsValueSpan.innerText = lens.distance.toFixed(2);
+            }
+            if (widgets.maintain) widgets.maintain.checked = lens.maintain_subject_size;
+        };
+        this._syncCaptureLensWidgets();
+        this.installCaptureViewShortcut();
     }
 
     _updateSAMCameraBanner() {
@@ -4087,7 +4283,7 @@ class PoseStudioWidget {
             if (isExport) {
                 this.exportParams[key] = val;
                 // Live preview for camera params - sync viewport too
-                const isCamParam = ['cam_zoom', 'cam_offset_x', 'cam_offset_y', 'cam_yaw_deg', 'cam_pitch_deg'].includes(key);
+                const isCamParam = ['cam_zoom', 'cam_offset_x', 'cam_offset_y', 'cam_yaw_deg', 'cam_pitch_deg', 'cam_fov_deg', 'cam_distance'].includes(key);
                 if (isCamParam) {
                     this.persistActivePoseCameraParams();
                 }
@@ -5314,13 +5510,23 @@ class PoseStudioWidget {
         if (pose.modelRotation != null && !this.isValidPoseVector(pose.modelRotation)) {
             throw new TypeError("姿势的模型旋转字段非法");
         }
-        // 只带两三根骨骼的半截姿势会让 viewer 把整具骨架归零、人偶消失，
-        // 所以要求骨骼覆盖度接近当前 rig（库里的老姿势是 bones-only，不能强制 bonePositions）
-        const boneCount = pose.bones ? Object.keys(pose.bones).length : 0;
-        const rigCount = this.viewer?.boneList?.length || 0;
-        const minBones = rigCount ? Math.ceil(rigCount * 0.8) : 10;
-        if (boneCount < minBones) {
-            throw new TypeError(`只给了 ${boneCount} 根骨骼（至少要 ${minBones} 根），像是半截姿势文件`);
+        // 静止姿势（T-pose）本来就 0 根旋转骨骼、只动一根也算正常姿势，不能按骨骼数量判定；
+        // 真正要拦的是「骨骼名对不上当前骨架」的别的模型姿势，以及什么都没有的空壳文件。
+        const boneNames = pose.bones ? Object.keys(pose.bones) : [];
+        const rig = this.viewer?.boneList;
+        if (boneNames.length && Array.isArray(rig) && rig.length) {
+            const known = new Set(rig.map((bone) => bone.name));
+            const unknown = boneNames.filter((name) => !known.has(name)).length;
+            if (unknown / boneNames.length >= 0.6) {
+                throw new TypeError(`骨骼名对不上当前骨架（${unknown}/${boneNames.length} 根不认识），像是别的模型的姿势`);
+            }
+        } else if (!boneNames.length) {
+            const hasBody = ["modelRotation", "camera", "cameraParams", "bonePositions",
+                "ikEffectorPositions", "poleTargetPositions", "hipBonePosition"]
+                .some((key) => pose[key] != null);
+            if (!hasBody) {
+                throw new TypeError("既没有骨骼，也没有姿势主体字段，不像是姿势文件");
+            }
         }
         for (const key of ["bones", "bonePositions", "ikEffectorPositions", "poleTargetPositions", "hipBonePosition"]) {
             const coordinates = pose[key];
@@ -5448,6 +5654,13 @@ class PoseStudioWidget {
             this.exportParams.cam_zoom = this._clipboard.cameraParams.zoom || 1.0;
             this.exportParams.cam_yaw_deg = this._clipboard.cameraParams.yaw_deg || 0;
             this.exportParams.cam_pitch_deg = this._clipboard.cameraParams.pitch_deg || 0;
+            this.setExportCaptureLens({
+                fov_deg: this._clipboard.cameraParams.fov_deg,
+                distance: this._clipboard.cameraParams.distance,
+                maintain_subject_size: this._clipboard.cameraParams.maintain_subject_size,
+                view: this._clipboard.cameraParams.view,
+            });
+            this._syncCaptureLensWidgets?.();
             this.syncCameraWidgets();
             this.updateCaptureCameraPreview();
             if (this.viewer && this.viewer.isInitialized()) this.applyCameraToViewer(true);
@@ -7489,6 +7702,15 @@ class PoseStudioWidget {
         this.exportParams.cam_zoom = Number(params.zoom ?? 1.0);
         this.exportParams.cam_yaw_deg = Number(params.yaw_deg ?? 0);
         this.exportParams.cam_pitch_deg = Number(params.pitch_deg ?? 0);
+        if (params.fov_deg !== undefined || params.distance !== undefined) {
+            this.setExportCaptureLens({
+                fov_deg: params.fov_deg,
+                distance: params.distance,
+                maintain_subject_size: params.maintain_subject_size,
+                view: params.view,
+            });
+            this._syncCaptureLensWidgets?.();
+        }
         this.syncCameraWidgets();
         this.applyCameraToViewer(true);
         this.viewer?.setCameraParams?.(this.currentCameraParams());
