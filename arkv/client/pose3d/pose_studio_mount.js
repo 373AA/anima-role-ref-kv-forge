@@ -121,6 +121,7 @@ export async function openPoseStudio(opts = {}) {
   ].join(';');
   close.onclick = () => {
     if (i18n) i18n.destroyPoseI18n();
+    try { if (widget && widget._morphBridge) widget._morphBridge.dispose(); } catch (err) { /* 忽略 */ }
     mask.remove();
   };
 

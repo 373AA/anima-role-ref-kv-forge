@@ -10,9 +10,16 @@ import { PoseViewerCore, IK_CHAINS } from "./vnccs_pose_studio_core.js";
 import { HAND_PRESETS } from "./vnccs_hand_presets.js";
 import { importMixamoFBXAsPoses } from "./vnccs_mixamo_import.js";
 import { detectAndParseJSON, extractKeypointsFromImage, convertOpenPoseToPose, roundTripTest } from "./vnccs_openpose_import.js";
+import { MorphBridge } from "./morph_bridge.js?v=20261211-1";
 
 // Determine the extension's base URL dynamically to support varied directory names (e.g. ComfyUI_VNCCS_Utils or vnccs-utils)
 const EXTENSION_URL = new URL(".", import.meta.url).toString();
+
+/** worker 传回来的顶点/骨骼可能是 Float32Array 也可能是普通数组 */
+function toFloat32(values) {
+    if (!values) return null;
+    return values instanceof Float32Array ? values : new Float32Array(values);
+}
 
 // === Styles ===
 const STYLES = `
@@ -7912,6 +7919,9 @@ class PoseStudioWidget {
                 // do the same explicit snap the Preview button uses.
                 this.viewer.loadData(d, true);
 
+                // 后台预热 morph worker：等用户拖第一个滑块时资产已解压好，免得先走一次后端
+                this._ensureMorphBridge();
+
                 // Apply lighting configuration
                 this.viewer.updateLights(this.lightParams);
 
@@ -8253,7 +8263,7 @@ class PoseStudioWidget {
         this.isMeshUpdating = true;
         this.pendingMeshUpdate = false;
 
-        this.loadModel(false).finally(() => {
+        this._requestMeshUpdate().finally(() => {
             const hasPendingMeshUpdate = this.pendingMeshUpdate;
             this.isMeshUpdating = false;
             if (hasPendingMeshUpdate) {
@@ -8270,6 +8280,100 @@ class PoseStudioWidget {
                     }
                 }
             }
+        });
+    }
+
+    /** 本地 morph 是否可用；失败一次后永久回落后端 */
+    get morphEnabled() {
+        return this._morphEnabled !== false;
+    }
+
+    _ensureMorphBridge() {
+        if (this._morphBridge && !this._morphBridge.isDisposed) return this._morphBridge;
+        const bridge = new MorphBridge({
+            onerror: (message) => console.warn('[ARKV] morph worker:', message),
+        });
+        this._morphBridge = bridge;
+        this._morphReady = false;
+        bridge.init().then(() => {
+            if (!this._disposed) {
+                this._morphReady = true;
+                console.info('[ARKV] 本地 morph 就绪（makehuman v2，浏览器内算体型）');
+            }
+        }).catch((err) => {
+            this._morphReady = false;
+            console.warn('[ARKV] 本地 morph 不可用，回落后端网格接口', err);
+        });
+        return bridge;
+    }
+
+    /** 滑块改动后：优先本地 morph，不可用时回落后端 update_preview */
+    _requestMeshUpdate() {
+        if (this.morphEnabled) {
+            this._ensureMorphBridge();
+            if (this._morphReady) return this.applyMorphParams();
+        }
+        return this.loadModel(false);
+    }
+
+    /** 把比例类滑块同步给 viewer（morph 会重刷骨骼静止位，必须带上这些参数） */
+    _syncMeshProportionsToViewer() {
+        const viewer = this.viewer;
+        if (!viewer) return;
+        const num = (key, fallback) => {
+            const value = Number(this.meshParams?.[key]);
+            return Number.isFinite(value) ? value : fallback;
+        };
+        viewer.headScale = num('head_size', 1);
+        viewer.armScale = num('arm_size', 1);
+        viewer.handScale = num('hand_size', 1);
+        if (viewer.boneLengthParams) {
+            const mapping = {
+                upper_arm_l_length: 'upper_arm_l',
+                upper_arm_r_length: 'upper_arm_r',
+                forearm_l_length: 'forearm_l',
+                forearm_r_length: 'forearm_r',
+                thigh_l_length: 'thigh_l',
+                thigh_r_length: 'thigh_r',
+                shin_l_length: 'shin_l',
+                shin_r_length: 'shin_r',
+                spine_length: 'spine',
+            };
+            for (const [sliderKey, groupKey] of Object.entries(mapping)) {
+                viewer.boneLengthParams[groupKey] = num(sliderKey, 0.5);
+            }
+        }
+    }
+
+    /** 把当前 meshParams 在 worker 里解算，再就地更新几何 + 骨骼静止位 */
+    applyMorphParams() {
+        const bridge = this._morphBridge;
+        if (!bridge || bridge.isDisposed || !this.viewer) return this.loadModel(false);
+        this._syncMeshProportionsToViewer();
+        this._morphSeq = (this._morphSeq || 0) + 1;
+        const seq = this._morphSeq;
+        return bridge.solve(this.meshParams).then((result) => {
+            if (!result || seq !== this._morphSeq) return false;
+            if (!this.viewer.isInitialized()) return false;
+            const ok = this.viewer.updateBodyVertices(
+                toFloat32(result.vertices),
+                toFloat32(result.bonePositions),
+                result.landmarks || null,
+                result.landmarkIndices || null,
+                result.indices || null,
+            );
+            if (!ok) {
+                console.warn('[ARKV] updateBodyVertices 拒绝这次 morph（几何不匹配），回落后端');
+                this._morphEnabled = false;
+                return this.loadModel(false);
+            }
+            this.updateRotationSliders();
+            this.syncToNode();
+            return true;
+        }).catch((err) => {
+            console.error('[ARKV] 本地 morph 解算失败，回落后端网格接口', err);
+            this._morphEnabled = false;
+            return this.loadModel(false);
         });
     }
 
