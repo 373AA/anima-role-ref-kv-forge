@@ -77,7 +77,13 @@ def _save_state(state):
 
 
 def find_models_lora():
-    """插件在 webui/extensions/<name>，模型目录是 webui/models/Lora。"""
+    """插件在 webui/extensions/<name>，模型目录是 webui/models/Lora。
+
+    想放到别处（比如独立模型盘）：设 ARKV_LORA_DIR 指向任意目录。
+    """
+    override = os.environ.get("ARKV_LORA_DIR", "").strip()
+    if override:
+        return os.path.normpath(override)
     cand = os.path.normpath(os.path.join(HERE, "..", "..", "models", "Lora"))
     if os.path.isdir(cand):
         return cand
