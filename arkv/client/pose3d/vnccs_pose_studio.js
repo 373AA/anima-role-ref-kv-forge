@@ -1481,6 +1481,22 @@ const STYLES = `
     color: var(--ps-accent-hover);
 }
 
+.vnccs-ps-modal-btn.danger {
+    border-color: rgba(255, 107, 129, 0.55);
+    color: #ff8a9b;
+    justify-content: center;
+}
+
+.vnccs-ps-modal-btn.danger:hover {
+    background: rgba(255, 107, 129, 0.16);
+    border-color: #ff6b81;
+    color: #ffb3bf;
+}
+
+.vnccs-ps-modal-btn.cancel {
+    justify-content: center;
+}
+
 .vnccs-ps-save-library-modal {
     width: min(680px, calc(100% - 32px));
     border-radius: 32px;

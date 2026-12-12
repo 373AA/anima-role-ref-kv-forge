@@ -254,6 +254,62 @@ export class CharacterSceneManager {
         this.fitAll();
     }
 
+    /** 删除前弹一次确认：角色的体型/姿势/站位一起丢，且不能撤销 */
+    confirmRemove(character) {
+        const container = this.widget?.container;
+        if (!container || !character) {
+            this.removeCharacter(character?.id);
+            return;
+        }
+        const overlay = document.createElement("div");
+        overlay.className = "vnccs-ps-modal-overlay";
+        overlay.style.zIndex = "1300";
+
+        const modal = document.createElement("div");
+        modal.className = "vnccs-ps-modal";
+        modal.style.width = "360px";
+        modal.style.maxWidth = "calc(100% - 32px)";
+
+        const title = document.createElement("div");
+        title.className = "vnccs-ps-modal-title";
+        title.textContent = "删除角色";
+
+        const content = document.createElement("div");
+        content.className = "vnccs-ps-modal-content";
+
+        const text = document.createElement("div");
+        text.style.cssText = "font-size:12px;line-height:1.7;margin-bottom:12px;";
+        text.textContent = `确定删除「${character.name}」？它的体型、姿势与站位会一起丢掉，且不能撤销。`;
+
+        const row = document.createElement("div");
+        row.style.cssText = "display:flex;gap:8px;justify-content:flex-end;";
+
+        const close = () => { if (overlay.parentNode) overlay.parentNode.removeChild(overlay); };
+
+        const btnCancel = document.createElement("button");
+        btnCancel.className = "vnccs-ps-modal-btn cancel";
+        btnCancel.textContent = "取消";
+        btnCancel.onclick = close;
+
+        const btnOk = document.createElement("button");
+        btnOk.className = "vnccs-ps-modal-btn danger";
+        btnOk.textContent = "删除";
+        btnOk.onclick = () => {
+            close();
+            this.removeCharacter(character.id);
+        };
+
+        row.appendChild(btnCancel);
+        row.appendChild(btnOk);
+        content.appendChild(text);
+        content.appendChild(row);
+        modal.appendChild(title);
+        modal.appendChild(content);
+        overlay.appendChild(modal);
+        overlay.onclick = (event) => { if (event.target === overlay) close(); };
+        container.appendChild(overlay);
+    }
+
     async removeCharacter(id) {
         const index = this.characters.findIndex((character) => character.id === id);
         if (index < 0) return;
@@ -453,7 +509,7 @@ export class CharacterSceneManager {
             del.title = "删除该角色";
             del.addEventListener("click", (event) => {
                 event.stopPropagation();
-                this.removeCharacter(character.id);
+                this.confirmRemove(character);
             });
 
             row.appendChild(swatch);
