@@ -99,6 +99,10 @@ Forge 每次启动都会跑根目录的 `install.py`，它只做三件事，耗�
 
 ### 分发包
 
+不想用 git 的人可以直接下载离线包（zip 解压后放进 `webui/extensions/` 即可）：
+
+https://github.com/373AA/anima-role-ref-kv-forge/releases/latest
+
 `python tools/make_dist.py --tag vX.Y.Z` 按 git 已跟踪文件打 zip（天然不含任何权重，
 脚本还会再拦一次 `*.safetensors/.ckpt/.pth/.pt`），产出 `dist/` 下的 zip + SHA256。
 发布到 GitHub Release 附件：`python tools/publish_release.py --tag vX.Y.Z`（需要 `GITHUB_TOKEN`）。
