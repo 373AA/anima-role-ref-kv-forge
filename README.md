@@ -62,15 +62,46 @@ https://raw.githubusercontent.com/373AA/anima-extensions-index/main/index.json
 
 把本目录放到 `webui/extensions/anima-role-ref-kv-forge/`。
 
-装好后还要做两件事：
+**方式四：脚本一把装（没有网页端时用）**
 
-1. 把 `anima-role-ref-kv-v3.1.safetensors` 放到 `webui/models/Lora/`
-2. 启动 Forge Neo，日志出现以下两行即正常：
+```bash
+python tools/quick_install.py --forge "D:\sd-webui-forge-neo-v3.6.8"
+```
+
+会自动 clone 到 `webui/extensions/`、拉指定分支、跑一遍 `install.py`。重复执行即更新。
+
+### 装完后的自检（install.py）
+
+Forge 每次启动都会跑根目录的 `install.py`，它只做三件事，耗时 0.2 秒左右：
+
+1. **adapter 自检**：`models/Lora` 里没有 `*role-ref-kv*.safetensors` 时，丢一个后台进程去原作者仓库
+   （`AnticPan/Anima-Role-Ref-KV`，hf-mirror 加速）下 253 MB 的 v3.1，断点续传，进度写
+   `arkv_adapter_download.log`。下完刷新页面，Adapter 下拉里就有了。
+   不想自动下：`ARKV_AUTO_ADAPTER=0`；想前台带进度下：`python install.py --fetch-adapter`。
+2. **可选依赖**：`transformers`（深度图）、`ultralytics`（人脸框）、`onnxruntime`（DWPose）、`cv2`，
+   缺哪个就打印对应 `pip install`。不替你装，避免顶掉 Forge 自己的 torch 版本。
+3. **素材完整性**：`character.json`、MakeHuman 体型数据、3D 面板 JS 缺一个就报「安装不完整」。
+
+启动日志出现以下两行即正常：
 
 ```
 [Anima RoleRefKV] SelfCrossAttention 已打补丁
 [ARKV Gallery] 图库路由已注册 8/8
 ```
+
+### 首次运行的网络开销
+
+| 时机 | 内容 | 大小 | 能不能关 |
+| --- | --- | --- | --- |
+| 首次启动 | adapter（install.py 后台） | 253 MB | `ARKV_AUTO_ADAPTER=0` |
+| 首次启动 | 图库镜像浅克隆（后台线程） | ~1.1 GB | `ARKV_AUTO_PULL=0` |
+| 首次「导入图片 → 生成姿势」 | SAM 3D Body + BiRefNet（+ 可选 DWPose） | ~2.9 GB | 不放模型就只用 DWPose 兜底 |
+
+### 分发包
+
+`python tools/make_dist.py --tag vX.Y.Z` 按 git 已跟踪文件打 zip（天然不含任何权重，
+脚本还会再拦一次 `*.safetensors/.ckpt/.pth/.pt`），产出 `dist/` 下的 zip + SHA256。
+发布到 GitHub Release 附件：`python tools/publish_release.py --tag vX.Y.Z`（需要 `GITHUB_TOKEN`）。
 
 ## 图库
 

@@ -33,6 +33,13 @@ ui_shots/
 # 本地回滚备份（不纳入提交）
 _backup_*/
 
+# 分发包产物（随 Release 附件发布，不进 git 历史）
+dist/
+
+# install.py 的自检状态与 adapter 后台下载日志
+.arkv_install_state.json
+arkv_adapter_download.log
+
 # 例外：随包分发的必需素材必须提交
 #   白模皮肤贴图 / 姿势库缩略图 / MakeHuman 缩略图
 !arkv/client/pose3d/poses/*.webp
