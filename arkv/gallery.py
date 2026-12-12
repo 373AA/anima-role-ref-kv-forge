@@ -732,6 +732,21 @@ def register_routes():
         code = 200 if result.get("status") == "success" else 400
         return JSONResponse(result, status_code=code)
 
+    async def api_prompt_pose(request: Request):
+        from . import prompt_pose as pp
+
+        body = await _pose_lib_body(request)
+        base = body.get("base_bones") if isinstance(body.get("base_bones"), dict) else None
+        result = await asyncio.to_thread(
+            pp.generate, str(body.get("prompt") or ""), str(body.get("engine") or "auto"), base
+        )
+        return JSONResponse(result)
+
+    async def api_prompt_pose_config():
+        from . import prompt_pose as pp
+
+        return JSONResponse(pp.config_status())
+
     async def api_pose_lib_noop():
         """其它同步类接口的空实现，避免控制台 404。"""
         return JSONResponse({"status": "success", "started": False, "running": False})
@@ -785,6 +800,9 @@ def register_routes():
             ("/arkv/pose_library/repositories/progress/{task_id}", api_pose_lib_repos_progress, "GET"),
             ("/arkv/pose_library/repositories/config", api_pose_lib_repos_config, "POST"),
             ("/arkv/pose_library/repositories/local/publish", api_pose_lib_local_publish, "POST"),
+            # 文本 → 姿势（本地规则 / 云端 LLM 双引擎）
+            ("/arkv/pose_studio/prompt_pose", api_prompt_pose, "POST"),
+            ("/arkv/pose_studio/prompt_pose/config", api_prompt_pose_config, "GET"),
             # 原版 Pose Studio 的节点同步会打这个地址（ComfyUI 侧用来回传截图），
             # Forge 没有节点可同步，这里接一个空实现，避免控制台里一堆 404。
             ("/arkv/pose_sync/upload_capture", api_pose_lib_noop, "POST"),
@@ -800,7 +818,7 @@ def register_routes():
                 added += 1
                 # 姿势库在 <img src> 里直接拼 /vnccs/... ，fetch 改写管不到图片，
                 # 这里给同一批接口再挂一份 /vnccs/ 别名。
-                if path.startswith("/arkv/pose_library/"):
+                if path.startswith("/arkv/pose_library/") or path.startswith("/arkv/pose_studio/"):
                     alias = "/vnccs/" + path[len("/arkv/"):]
                     app.add_api_route(alias, endpoint, methods=[method])
             except Exception as exc:

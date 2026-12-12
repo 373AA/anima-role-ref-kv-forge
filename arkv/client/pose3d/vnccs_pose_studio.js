@@ -3447,6 +3447,13 @@ class PoseStudioWidget {
         actions.appendChild(copyBtn);
         actions.appendChild(pasteBtn);
 
+        const promptPoseBtn = document.createElement("button");
+        promptPoseBtn.className = "vnccs-ps-btn";
+        promptPoseBtn.innerHTML = '<span class="vnccs-ps-btn-icon">✨</span> 文本';
+        promptPoseBtn.title = "用一句话生成姿势（本地规则 / 云端 LLM）";
+        promptPoseBtn.addEventListener("click", () => this.showPromptPoseModal());
+        actions.appendChild(promptPoseBtn);
+
         // Footer
         const footer = document.createElement("div");
         footer.className = "vnccs-ps-footer";
@@ -5835,6 +5842,190 @@ class PoseStudioWidget {
         this._toast("已粘贴姿势");
     }
 
+    /** 文本 → 姿势：本地规则引擎 / 云端 LLM 引擎，两条都走同一套语义操作再叠角度 */
+    showPromptPoseModal() {
+        const overlay = document.createElement("div");
+        overlay.className = "vnccs-ps-modal-overlay";
+        overlay.style.zIndex = "1200";
+
+        const modal = document.createElement("div");
+        modal.className = "vnccs-ps-modal";
+        modal.style.width = "460px";
+        modal.style.maxWidth = "calc(100% - 32px)";
+
+        const title = document.createElement("div");
+        title.className = "vnccs-ps-modal-title";
+        title.innerText = "✨ 文本生成姿势";
+
+        const content = document.createElement("div");
+        content.className = "vnccs-ps-modal-content";
+
+        const input = document.createElement("textarea");
+        input.className = "vnccs-ps-input";
+        input.rows = 3;
+        input.placeholder = "例如：右手举起挥手打招呼 / 双手叉腰，身体向左侧倾 / 深蹲，手臂前伸";
+        input.style.width = "100%";
+        input.style.marginBottom = "8px";
+        input.style.resize = "vertical";
+
+        const engineRow = document.createElement("div");
+        engineRow.style.cssText = "display:flex;align-items:center;gap:8px;margin-bottom:8px;font-size:12px;";
+        const engineLabel = document.createElement("span");
+        engineLabel.innerText = "引擎";
+        engineLabel.style.opacity = "0.8";
+        const engineSelect = document.createElement("select");
+        engineSelect.className = "vnccs-ps-input";
+        engineSelect.style.flex = "1";
+        [
+            ["auto", "自动（云端可用就用云端，否则本地）"],
+            ["local", "本地规则（离线、确定）"],
+            ["cloud", "云端 LLM（理解更自由）"],
+        ].forEach(([value, label]) => {
+            const opt = document.createElement("option");
+            opt.value = value;
+            opt.innerText = label;
+            engineSelect.appendChild(opt);
+        });
+        engineRow.appendChild(engineLabel);
+        engineRow.appendChild(engineSelect);
+
+        const statusLine = document.createElement("div");
+        statusLine.style.cssText = "font-size:11px;line-height:1.6;opacity:0.75;margin-bottom:10px;";
+        statusLine.innerText = "本地规则：可用";
+
+        const btnRow = document.createElement("div");
+        btnRow.style.cssText = "display:flex;gap:8px;justify-content:flex-end;";
+
+        const btnCancel = document.createElement("button");
+        btnCancel.className = "vnccs-ps-modal-btn cancel";
+        btnCancel.innerText = "取消";
+        const close = () => { if (overlay.parentNode) overlay.parentNode.removeChild(overlay); };
+        btnCancel.onclick = close;
+
+        const btnRun = document.createElement("button");
+        btnRun.className = "vnccs-ps-modal-btn";
+        btnRun.innerText = "生成姿势";
+
+        const setStatus = (text, isError = false) => {
+            statusLine.innerText = text;
+            statusLine.style.color = isError ? "#ff6b81" : "";
+            statusLine.style.opacity = isError ? "1" : "0.75";
+        };
+
+        const run = async () => {
+            const prompt = (input.value || "").trim();
+            if (!prompt) {
+                setStatus("先写一句描述", true);
+                return;
+            }
+            btnRun.disabled = true;
+            btnRun.innerText = "生成中…";
+            try {
+                const res = await fetch("/vnccs/pose_studio/prompt_pose", {
+                    method: "POST",
+                    headers: { "Content-Type": "application/json" },
+                    body: JSON.stringify({ prompt, engine: engineSelect.value }),
+                });
+                const data = await res.json();
+                if (!res.ok || data.status !== "success") {
+                    throw new Error(data.message || `HTTP ${res.status}`);
+                }
+                const current = this.viewer.getPose() || { bones: {} };
+                const bones = Object.assign({}, current.bones);
+                for (const [name, value] of Object.entries(data.bones || {})) {
+                    if (Array.isArray(value) && value.length === 3) bones[name] = value;
+                }
+                const next = Object.assign({}, current, { type: "single_pose", bones, prompt: data.prompt });
+                this.validateImportedPose(next);
+                this.viewer.recordState?.();
+                this.viewer.setPose(next, false);
+                this.poses[this.activeTab] = this._groundAlignPose(this.viewer.getPose());
+                this.viewer.setPose(this.poses[this.activeTab], true);
+                this.updateRotationSliders();
+                this.syncToNode();
+                const engineName = data.engine === "cloud" ? "云端" : "本地";
+                this._toast(`文本生成姿势（${engineName}）：${data.note || "已应用"}`);
+                if (data.message) console.info("[ARKV] prompt pose:", data.message);
+                close();
+            } catch (err) {
+                setStatus(`生成失败：${err?.message || err}`, true);
+            } finally {
+                btnRun.disabled = false;
+                btnRun.innerText = "生成姿势";
+            }
+        };
+        btnRun.onclick = run;
+        input.addEventListener("keydown", (e) => {
+            if (e.key === "Enter" && (e.ctrlKey || e.metaKey)) {
+                e.preventDefault();
+                run();
+            }
+        });
+
+        btnRow.appendChild(btnCancel);
+        btnRow.appendChild(btnRun);
+        content.appendChild(input);
+        content.appendChild(engineRow);
+        content.appendChild(statusLine);
+        content.appendChild(btnRow);
+        modal.appendChild(title);
+        modal.appendChild(content);
+        overlay.appendChild(modal);
+        overlay.onclick = (e) => { if (e.target === overlay) close(); };
+        this.container.appendChild(overlay);
+        setTimeout(() => input.focus(), 30);
+
+        fetch("/vnccs/pose_studio/prompt_pose/config")
+            .then((r) => r.json())
+            .then((cfg) => {
+                const cloud = cfg.cloud_ready
+                    ? `云端：已配置 ${cfg.model || ""}`
+                    : `云端：未配置（在 arkv/prompt_pose_config.json 填 api_key，或用 ARKV_PROMPT_POSE_API_KEY）`;
+                setStatus(`本地规则：可用　·　${cloud}`);
+            })
+            .catch(() => setStatus("本地规则：可用　·　云端：状态未知"));
+    }
+
+    /** 文本生成常见跪/坐/蹲会把脚抬离地面：用 pelvis 的 rest 偏移把最低的脚按回地面 */
+    _groundAlignPose(pose) {
+        const v = this.viewer;
+        const THREE = v && v.THREE;
+        if (!v || !THREE || !v.bones || !v.bones.pelvis || !v.scene) return pose;
+        const names = ["foot_l", "foot_r", "calf_l", "calf_r", "hand_l", "hand_r"];
+        const lowest = () => {
+            v.scene.updateMatrixWorld(true);
+            let min = Infinity;
+            for (const name of names) {
+                const bone = v.bones[name];
+                if (!bone) continue;
+                const p = bone.getWorldPosition(new THREE.Vector3());
+                if (Number.isFinite(p.y)) min = Math.min(min, p.y);
+            }
+            return min;
+        };
+        try {
+            v.setPose({ bones: {}, bonePositions: {} }, true);
+            const baseline = lowest();
+            const pelvisRest = v.initialBoneStates?.pelvis?.position || v.bones.pelvis.position;
+            const rest = [pelvisRest.x, pelvisRest.y, pelvisRest.z];
+            v.setPose(pose, true);
+            const current = lowest();
+            if (!Number.isFinite(baseline) || !Number.isFinite(current)) return pose;
+            const delta = current - baseline;
+            if (Math.abs(delta) < 0.08) return pose;
+            const shifted = Object.assign({}, pose, {
+                bonePositions: Object.assign({}, pose.bonePositions, {
+                    pelvis: [rest[0], rest[1] - delta, rest[2]],
+                }),
+            });
+            v.setPose(shifted, true);
+            return shifted;
+        } catch (err) {
+            console.warn("[ARKV] 落地对齐失败", err);
+            return pose;
+        }
+    }
+
     showExportModal() {
         // Create modal structure
         const overlay = document.createElement("div");
@@ -6835,6 +7026,9 @@ class PoseStudioWidget {
             <div class="vnccs-ps-library-modal-header">
                 <div class="vnccs-ps-library-modal-title">📚 Pose Library</div>
                 <div class="vnccs-ps-library-header-actions">
+                    <button class="vnccs-ps-btn vnccs-ps-library-prompt-pose" title="用一句话生成姿势">
+                        <span class="vnccs-ps-btn-icon">✨</span> 文本生成
+                    </button>
                     <button class="vnccs-ps-btn primary vnccs-ps-library-save-current">
                         <span class="vnccs-ps-btn-icon">💾</span> Save Current Pose
                     </button>
@@ -6886,6 +7080,7 @@ class PoseStudioWidget {
         };
         modal.querySelector('.vnccs-ps-modal-close').onclick = closeLibraryModal;
         modal.querySelector('.vnccs-ps-library-save-current').onclick = () => this.showSaveToLibraryModal();
+        modal.querySelector('.vnccs-ps-library-prompt-pose')?.addEventListener('click', () => this.showPromptPoseModal());
         modal.querySelector('.vnccs-ps-library-menu-btn').onclick = () => this.toggleLibrarySettings();
         this.librarySearchInput.addEventListener('input', () => this.renderLibrary());
         overlay.onclick = (e) => { if (e.target === overlay) closeLibraryModal(); };

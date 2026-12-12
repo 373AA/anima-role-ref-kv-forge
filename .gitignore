@@ -20,6 +20,9 @@ tools/_vnccs_data/CharacterData/makehuman/
 arkv/pose_library/
 arkv/cache/
 
+# 文本→姿势的云端密钥（本机私有；仓库里只留 example）
+arkv/prompt_pose_config.json
+
 # 本地测试产物
 _arkv_out/
 ui_shots/

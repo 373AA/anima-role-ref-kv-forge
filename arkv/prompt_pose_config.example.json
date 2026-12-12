@@ -1,0 +1,8 @@
+{
+  "base_url": "https://dashscope.aliyuncs.com/compatible-mode/v1",
+  "api_key": "",
+  "model": "qwen-plus",
+  "proxy": "",
+  "timeout": 60,
+  "_说明": "文本→姿势的云端引擎配置。把 api_key 填成自己的 DashScope（或任意 OpenAI 兼容服务）密钥后重启 Forge 生效；也可以用环境变量 ARKV_PROMPT_POSE_API_KEY / ARKV_PROMPT_POSE_BASE_URL / ARKV_PROMPT_POSE_MODEL 覆盖。"
+}
