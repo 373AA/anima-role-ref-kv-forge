@@ -11,6 +11,47 @@
 
 ---
 
+## 一键部署
+
+**Windows PowerShell**（把第一行的 Forge 根目录改成你的）：
+
+```powershell
+$d = "D:\sd-webui-forge-neo-v3.6.8"
+git clone https://github.com/373AA/anima-role-ref-kv-forge.git "$d\webui\extensions\anima-role-ref-kv-forge"
+& "$d\system\python\python.exe" "$d\webui\extensions\anima-role-ref-kv-forge\install.py" --fetch-adapter
+```
+
+**Linux / macOS**：
+
+```bash
+d=/opt/sd-webui-forge-neo
+git clone https://github.com/373AA/anima-role-ref-kv-forge.git "$d/webui/extensions/anima-role-ref-kv-forge"
+"$d/system/python/python.exe" "$d/webui/extensions/anima-role-ref-kv-forge/install.py" --fetch-adapter
+```
+
+两条命令做完三件事：clone 进 `webui/extensions/`、跑自检（约 0.2 秒）、前台带进度拉 253 MB 的 adapter 到
+`webui/models/Lora/`。之后重启 Forge，面板里就有「Anima 参考三槽」标签页。
+
+- 不想等 adapter 下完就启动：去掉 `--fetch-adapter`，`install.py` 会在后台续传，进度看 `arkv_adapter_download.log`
+- 已经装过想升级：`git -C "<Forge根>/webui/extensions/anima-role-ref-kv-forge" pull --ff-only`，重启 Forge
+- 没有 git／想离线：下 [Release 分发包](https://github.com/373AA/anima-role-ref-kv-forge/releases/latest) 解压到 `webui/extensions/`
+- 姿势解析权重（SAM 3D Body + BiRefNet，约 2.9 GB）不在包里，首次点「导入图片 → 生成姿势」时按 `arkv/models` 自动下载
+
+### 相关链接
+
+| 链接 | 用途 |
+| --- | --- |
+| [Releases（最新分发包）](https://github.com/373AA/anima-role-ref-kv-forge/releases/latest) | 免 git 的离线 zip，含 SHA256 |
+| [扩展索引 URL](https://raw.githubusercontent.com/373AA/anima-extensions-index/main/index.json) | 填进 `Extensions → Available → Extension index URL`，可在列表里直接装 |
+| [install.py](install.py) | 启动自检 + adapter 自动下载，Forge 每次启动都会跑 |
+| [tools/quick_install.py](tools/quick_install.py) | 已在本机时用脚本更新：`python tools/quick_install.py --forge <Forge根>` |
+| [tools/make_dist.py](tools/make_dist.py) / [tools/publish_release.py](tools/publish_release.py) | 打分发包 / 发 Release 附件 |
+| [NOTICE.md](NOTICE.md) | 上游版权声明与许可 |
+| [AnticPan/Anima-Role-Ref-KV](https://huggingface.co/AnticPan/Anima-Role-Ref-KV) | adapter 原作者仓库（非商业许可） |
+| [anhao/ai-pose-gallery-zh](https://github.com/anhao/ai-pose-gallery-zh) | 图库数据来源（运行时浅克隆） |
+
+---
+
 ## 上游来源（Upstream）
 
 本插件不是从零实现，主体能力来自以下上游，二次开发部分见「本插件做了什么」。
@@ -36,7 +77,7 @@
 
 ## 安装
 
-三种装法，任选一种，效果一样。
+上面的一键部署是最短路径。习惯用网页端的，下面四种任选一种，效果一样。
 
 **方式一：Install from URL（最省事）**
 
@@ -62,13 +103,13 @@ https://raw.githubusercontent.com/373AA/anima-extensions-index/main/index.json
 
 把本目录放到 `webui/extensions/anima-role-ref-kv-forge/`。
 
-**方式四：脚本一把装（没有网页端时用）**
+**方式四：仓库已在本机时用脚本更新**
 
 ```bash
 python tools/quick_install.py --forge "D:\sd-webui-forge-neo-v3.6.8"
 ```
 
-会自动 clone 到 `webui/extensions/`、拉指定分支、跑一遍 `install.py`。重复执行即更新。
+会自动 clone（或 `ff-only` 更新）到 `webui/extensions/`、拉指定分支、跑一遍 `install.py`。重复执行即更新。
 
 ### 装完后的自检（install.py）
 
