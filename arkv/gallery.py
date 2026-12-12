@@ -22,6 +22,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
 import os
 import shutil
@@ -670,8 +671,69 @@ def register_routes():
 
         return JSONResponse(lib.list_repositories())
 
+    async def _pose_lib_body(request: Request) -> dict:
+        try:
+            payload = await request.json()
+        except Exception:
+            payload = {}
+        return payload if isinstance(payload, dict) else {}
+
+    async def api_pose_lib_repos_add(request: Request):
+        from . import pose_library_api as lib
+
+        result = await asyncio.to_thread(lib.add_repository, await _pose_lib_body(request))
+        code = 200 if result.get("status") == "success" else 400
+        return JSONResponse(result, status_code=code)
+
+    async def api_pose_lib_repos_toggle(request: Request):
+        from . import pose_library_api as lib
+
+        result = await asyncio.to_thread(lib.toggle_repository, await _pose_lib_body(request))
+        code = 200 if result.get("status") == "success" else 400
+        return JSONResponse(result, status_code=code)
+
+    async def api_pose_lib_repos_delete(repo_id: str):
+        from . import pose_library_api as lib
+
+        result = await asyncio.to_thread(lib.delete_repository, repo_id)
+        code = 200 if result.get("status") == "success" else 400
+        return JSONResponse(result, status_code=code)
+
+    async def api_pose_lib_repos_refresh(request: Request):
+        from . import pose_library_api as lib
+
+        result = await asyncio.to_thread(lib.refresh_repositories, await _pose_lib_body(request))
+        code = 200 if result.get("status") == "success" else 400
+        return JSONResponse(result, status_code=code)
+
+    async def api_pose_lib_repos_auto_refresh(request: Request):
+        from . import pose_library_api as lib
+
+        result = await asyncio.to_thread(lib.start_auto_refresh, await _pose_lib_body(request))
+        return JSONResponse(result)
+
+    async def api_pose_lib_repos_progress(task_id: str):
+        from . import pose_library_api as lib
+
+        task = lib.get_task(task_id)
+        if not task:
+            return JSONResponse({"status": "unknown", "message": "任务不存在或已过期"}, status_code=404)
+        return JSONResponse(task)
+
+    async def api_pose_lib_repos_config(request: Request):
+        from . import pose_library_api as lib
+
+        return JSONResponse(await asyncio.to_thread(lib.update_config, await _pose_lib_body(request)))
+
+    async def api_pose_lib_local_publish(request: Request):
+        from . import pose_library_api as lib
+
+        result = await asyncio.to_thread(lib.publish_local, await _pose_lib_body(request))
+        code = 200 if result.get("status") == "success" else 400
+        return JSONResponse(result, status_code=code)
+
     async def api_pose_lib_noop():
-        """仓库同步类接口：本地模式下没有远端可拉，直接回“未启动”。"""
+        """其它同步类接口的空实现，避免控制台 404。"""
         return JSONResponse({"status": "success", "started": False, "running": False})
 
     # ---- 姿势解析服务（SAM 3D Body / OpenPose），按需拉起独立子进程 ----
@@ -715,8 +777,14 @@ def register_routes():
             ("/arkv/pose_library/save", api_pose_lib_save, "POST"),
             ("/arkv/pose_library/delete/{name}", api_pose_lib_delete, "DELETE"),
             ("/arkv/pose_library/repositories", api_pose_lib_repos, "GET"),
-            ("/arkv/pose_library/repositories/auto_refresh", api_pose_lib_noop, "POST"),
-            ("/arkv/pose_library/repositories/refresh", api_pose_lib_noop, "POST"),
+            ("/arkv/pose_library/repositories/add", api_pose_lib_repos_add, "POST"),
+            ("/arkv/pose_library/repositories/toggle", api_pose_lib_repos_toggle, "POST"),
+            ("/arkv/pose_library/repositories/delete/{repo_id}", api_pose_lib_repos_delete, "DELETE"),
+            ("/arkv/pose_library/repositories/refresh", api_pose_lib_repos_refresh, "POST"),
+            ("/arkv/pose_library/repositories/auto_refresh", api_pose_lib_repos_auto_refresh, "POST"),
+            ("/arkv/pose_library/repositories/progress/{task_id}", api_pose_lib_repos_progress, "GET"),
+            ("/arkv/pose_library/repositories/config", api_pose_lib_repos_config, "POST"),
+            ("/arkv/pose_library/repositories/local/publish", api_pose_lib_local_publish, "POST"),
             # 原版 Pose Studio 的节点同步会打这个地址（ComfyUI 侧用来回传截图），
             # Forge 没有节点可同步，这里接一个空实现，避免控制台里一堆 404。
             ("/arkv/pose_sync/upload_capture", api_pose_lib_noop, "POST"),

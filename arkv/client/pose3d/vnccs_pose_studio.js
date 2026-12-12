@@ -1937,6 +1937,13 @@ const STYLES = `
     gap: 16px;
 }
 
+.vnccs-ps-library-repo-config {
+    display: grid;
+    grid-template-columns: minmax(0, 1fr) minmax(0, 1fr) auto;
+    gap: 12px;
+    margin-top: 10px;
+}
+
 .vnccs-ps-library-repo-notice {
     display: none;
     padding: 14px 18px;
@@ -7010,6 +7017,8 @@ class PoseStudioWidget {
             const data = await res.json();
             this.localPoseRepository = data.local_repository || null;
             this.poseRepositories = data.repositories || [];
+            this.hfEndpoint = data.hf_endpoint || '';
+            this.hfTokenSet = !!data.hf_token_set;
             this.renderPoseRepositorySettings();
             if (forceRepoId) await this.refreshSinglePoseRepository(forceRepoId);
         } catch (err) {
@@ -7024,20 +7033,26 @@ class PoseStudioWidget {
             <div class="vnccs-ps-library-settings-head">
                 <div>
                     <div class="vnccs-ps-library-settings-title">Pose Repositories</div>
-                    <div class="vnccs-ps-library-settings-subtitle">Hugging Face libraries can be enabled, disabled, refreshed, or removed.</div>
+                    <div class="vnccs-ps-library-settings-subtitle">挂 Hugging Face 数据集仓库（owner/name）或本机文件夹（完整路径）；内置与「我的姿势」可停用、不可删。</div>
                 </div>
                 <button class="vnccs-ps-btn vnccs-ps-library-settings-back">Back to poses</button>
             </div>
             <div class="vnccs-ps-library-local-repo"></div>
             <div class="vnccs-ps-library-repo-notice"></div>
             <div class="vnccs-ps-library-repo-add">
-                <input class="vnccs-ps-input vnccs-ps-library-repo-input" type="text" placeholder="owner/repository">
+                <input class="vnccs-ps-input vnccs-ps-library-repo-input" type="text" placeholder="owner/repo 或 D:\poses\我的姿势库">
                 <button class="vnccs-ps-btn primary vnccs-ps-library-repo-add-btn">Add Repository</button>
+            </div>
+            <div class="vnccs-ps-library-repo-config">
+                <input class="vnccs-ps-input vnccs-ps-library-hf-endpoint" type="text" placeholder="HF endpoint（默认 https://hf-mirror.com）" value="${this.escapeHtml(this.hfEndpoint || '')}">
+                <input class="vnccs-ps-input vnccs-ps-library-hf-token" type="password" placeholder="HF token ${this.hfTokenSet ? '（已保存，留空不改）' : '（私有仓库/发布用）'}">
+                <button class="vnccs-ps-btn vnccs-ps-library-hf-save">Save HF</button>
             </div>
             <div class="vnccs-ps-library-repo-list"></div>
         `;
         this.librarySettingsEl.querySelector('.vnccs-ps-library-settings-back').onclick = () => this.toggleLibrarySettings(false);
         this.librarySettingsEl.querySelector('.vnccs-ps-library-repo-add-btn').onclick = () => this.addPoseRepository();
+        this.librarySettingsEl.querySelector('.vnccs-ps-library-hf-save').onclick = () => this.saveHfConfig();
         const input = this.librarySettingsEl.querySelector('.vnccs-ps-library-repo-input');
         input.addEventListener('keydown', (event) => {
             if (event.key === 'Enter') this.addPoseRepository();
@@ -7062,7 +7077,7 @@ class PoseStudioWidget {
             card.innerHTML = `
                 <div>
                     <div class="vnccs-ps-library-repo-title">${this.escapeHtml(repo.title || repo.repo_id)}</div>
-                    <div class="vnccs-ps-library-repo-id">${this.escapeHtml(repo.repo_id)}</div>
+                    <div class="vnccs-ps-library-repo-id">${this.escapeHtml(repo.repo_id)} · ${this.escapeHtml(this.poseRepositoryKindLabel(repo.kind))}</div>
                     <div class="vnccs-ps-library-repo-meta">${Number(repo.pose_count || 0)} poses · ${repo.enabled ? 'enabled' : 'disabled'} · ${this.escapeHtml(status)} · checked ${this.escapeHtml(checked)}${this.escapeHtml(syncMeta)}</div>
                 </div>
                 <div class="vnccs-ps-library-repo-actions">
@@ -7260,6 +7275,38 @@ class PoseStudioWidget {
         } catch (err) {
             this.showRepositoryNotice(`Failed to add repository: ${err?.message || err}`, true);
         }
+    }
+
+    async saveHfConfig() {
+        const endpoint = this.librarySettingsEl?.querySelector('.vnccs-ps-library-hf-endpoint')?.value.trim() || '';
+        const token = this.librarySettingsEl?.querySelector('.vnccs-ps-library-hf-token')?.value.trim() || '';
+        const payload = { hf_endpoint: endpoint };
+        if (token) payload.hf_token = token;
+        try {
+            const res = await fetch('/vnccs/pose_library/repositories/config', {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify(payload),
+            });
+            const data = await res.json().catch(() => ({}));
+            if (!res.ok) throw new Error(data?.error || `HTTP ${res.status}`);
+            const tokenInput = this.librarySettingsEl?.querySelector('.vnccs-ps-library-hf-token');
+            if (tokenInput) tokenInput.value = '';
+            this.hfEndpoint = data.hf_endpoint || endpoint;
+            this.hfTokenSet = !!data.hf_token_set;
+            this.clearRepositoryNotice();
+            this.showRepositoryNotice(`HF 设置已保存${this.hfTokenSet ? '（token 已存）' : ''}。`);
+        } catch (err) {
+            this.showRepositoryNotice(`保存 HF 设置失败：${err?.message || err}`, true);
+        }
+    }
+
+    poseRepositoryKindLabel(kind) {
+        if (kind === 'hf') return 'Hugging Face';
+        if (kind === 'folder') return '本地文件夹';
+        if (kind === 'builtin') return '内置';
+        if (kind === 'local') return '本地保存';
+        return kind || '';
     }
 
     createRepositoryTaskId(prefix = "repo") {
