@@ -3605,6 +3605,47 @@ class PoseStudioWidget {
         skydomeRow.appendChild(skydomeText);
         lightSection.content.appendChild(skydomeRow);
 
+        // 机位描述 → 天幕（补上游那条文本链路）：填 from left / low angle 这类词，网格按描述转
+        const camPromptRow = document.createElement("div");
+        camPromptRow.className = "vnccs-ps-field";
+        camPromptRow.style.cssText = "display:flex;gap:6px;align-items:center;margin:-4px 0 12px 0;";
+
+        const camPromptInput = document.createElement("input");
+        camPromptInput.type = "text";
+        camPromptInput.className = "vnccs-ps-input";
+        camPromptInput.style.flex = "1 1 auto";
+        camPromptInput.placeholder = "机位描述：from left, low angle, close-up";
+        camPromptInput.title = "按一句机位描述转天幕（和移动镜头等价，最后操作的那个生效）";
+
+        const camPromptBtn = document.createElement("button");
+        camPromptBtn.className = "vnccs-ps-btn";
+        camPromptBtn.style.flex = "none";
+        camPromptBtn.textContent = "应用";
+        camPromptBtn.onclick = () => {
+            if (this.exportParams.directional_skydome_enabled !== true) {
+                this._toast("先勾上「方向天幕」再按描述转");
+                return;
+            }
+            const text = (camPromptInput.value || "").trim();
+            if (!text) {
+                this._toast("先写一句机位描述，比如 from left, low angle");
+                return;
+            }
+            if (this.setSkydomeFromCameraPrompt(text, { force: true })) {
+                this._toast("天幕已按机位描述转向");
+            }
+        };
+        camPromptInput.addEventListener("keydown", (event) => {
+            if (event.key === "Enter") {
+                event.preventDefault();
+                camPromptBtn.onclick();
+            }
+        });
+
+        camPromptRow.appendChild(camPromptInput);
+        camPromptRow.appendChild(camPromptBtn);
+        lightSection.content.appendChild(camPromptRow);
+
         const lightToolbar = document.createElement("div");
         lightToolbar.className = "vnccs-ps-light-header";
         lightToolbar.style.padding = "0 0 8px 0";
