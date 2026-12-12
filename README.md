@@ -35,13 +35,15 @@ git clone https://github.com/373AA/anima-role-ref-kv-forge.git "$d/webui/extensi
 - 不想等 adapter 下完就启动：去掉 `--fetch-adapter`，`install.py` 会在后台续传，进度看 `arkv_adapter_download.log`
 - 已经装过想升级：`git -C "<Forge根>/webui/extensions/anima-role-ref-kv-forge" pull --ff-only`，重启 Forge
 - 没有 git／想离线：下 [Release 分发包](https://github.com/373AA/anima-role-ref-kv-forge/releases/latest) 解压到 `webui/extensions/`
-- 姿势解析权重（SAM 3D Body + BiRefNet，约 2.9 GB）不在包里，首次点「导入图片 → 生成姿势」时按 `arkv/models` 自动下载
+- 姿势解析权重（SAM 3D Body + BiRefNet + Depth-Anything，约 3.5 GB）不在包里，首次点「导入图片 → 生成姿势」时按 `arkv/models` 自动下载
+- 不想走自动下载：下 [HF 离线模型包](https://huggingface.co/longxianshen/anima-role-ref-kv-models)，解压到 Forge 根目录即对齐全部路径
 
 ### 相关链接
 
 | 链接 | 用途 |
 | --- | --- |
 | [Releases（最新分发包）](https://github.com/373AA/anima-role-ref-kv-forge/releases/latest) | 免 git 的离线 zip，含 SHA256 |
+| [HF 模型镜像](https://huggingface.co/longxianshen/anima-role-ref-kv-models) | 3.47 GB 整包 zip + 按目录散文件，不含 adapter |
 | [扩展索引 URL](https://raw.githubusercontent.com/373AA/anima-extensions-index/main/index.json) | 填进 `Extensions → Available → Extension index URL`，可在列表里直接装 |
 | [install.py](install.py) | 启动自检 + adapter 自动下载，Forge 每次启动都会跑 |
 | [tools/quick_install.py](tools/quick_install.py) | 已在本机时用脚本更新：`python tools/quick_install.py --forge <Forge根>` |
@@ -137,6 +139,7 @@ Forge 每次启动都会跑根目录的 `install.py`，它只做三件事，耗�
 | 首次启动 | adapter（install.py 后台） | 253 MB | `ARKV_AUTO_ADAPTER=0` |
 | 首次启动 | 图库镜像浅克隆（后台线程） | ~1.1 GB | `ARKV_AUTO_PULL=0` |
 | 首次「导入图片 → 生成姿势」 | SAM 3D Body + BiRefNet（+ 可选 DWPose） | ~2.9 GB | 不放模型就只用 DWPose 兜底 |
+| 首次切到深度视图 | Depth-Anything-V2 Base | 372 MB | 不用深度视图就不下 |
 
 ### 分发包
 
@@ -147,6 +150,23 @@ https://github.com/373AA/anima-role-ref-kv-forge/releases/latest
 `python tools/make_dist.py --tag vX.Y.Z` 按 git 已跟踪文件打 zip（天然不含任何权重，
 脚本还会再拦一次 `*.safetensors/.ckpt/.pth/.pt`），产出 `dist/` 下的 zip + SHA256。
 发布到 GitHub Release 附件：`python tools/publish_release.py --tag vX.Y.Z`（需要 `GITHUB_TOKEN`）。
+
+### 离线模型包（HuggingFace）
+
+自动下载不稳时，直接拿整包权重（**3.47 GB**，12 个文件，不含 adapter）：
+
+https://huggingface.co/longxianshen/anima-role-ref-kv-models/blob/main/arkv-models-2026-12-13-noadapter.zip
+
+```bash
+unzip arkv-models-2026-12-13-noadapter.zip -d <Forge 根目录>
+# → webui/extensions/anima-role-ref-kv-forge/arkv/models/{sam3dbody,depth,birefnet,controlnet}/...
+```
+
+- 包内层级就是 Forge 根目录，解压即对位；包根 `README_MODELS.txt` 带逐文件字节数与 SHA256
+- SHA256：`f98c97df45ad2da35dc6f28e3cdedd801611a0ca1dcb0d23859b069cc0567cc2`
+- adapter 不在包里（原作者非商业许可），仍由 `python install.py --fetch-adapter` 从原站拉
+- 同一仓库也有按目录的散文件，可以只挑需要的：`hf download longxianshen/anima-role-ref-kv-models --include "depth/*" --local-dir ./models`
+- 本地自己重打包：`python tools/pack_models.py --forge <Forge根> --no-adapter`（`--no-optional` 再去掉 DWPose 兜底）
 
 ## 图库
 
