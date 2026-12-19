@@ -482,12 +482,36 @@ export async function openPoseStudio(opts = {}) {
     }
   };
 
+  // 3D 画面的宽高比直接推到上面的「宽度/高度」：出图比例 = 取景框比例，构图不跳
+  const fitBtn = document.createElement('button');
+  fitBtn.type = 'button';
+  fitBtn.textContent = '📐 画面比例';
+  fitBtn.title = '按当前取景框（输出宽高）的比例，把文生图/图生图的宽度、高度改成一致（面积不变）';
+  fitBtn.style.cssText = [
+    'position:fixed', 'right:200px', 'bottom:112px', 'z-index:100000',
+    'padding:9px 14px', 'border-radius:9px', 'font-size:13px', 'font-weight:600',
+    'border:1px solid #4a4a5a', 'background:rgba(27,26,36,.92)', 'color:#e8e2f5', 'cursor:pointer',
+  ].join(';');
+  fitBtn.onclick = () => {
+    const ep = w.exportParams || {};
+    const vw = Math.round(Number(ep.view_width) || Number(ep.cam_width) || 1024);
+    const vh = Math.round(Number(ep.view_height) || Number(ep.cam_height) || 1024);
+    const fit = window.arkvFitToSize ? window.arkvFitToSize(vw, vh) : null;
+    if (!fit) {
+      fitBtn.textContent = window.arkvFitToSize ? '✗ 读不到宽度/高度' : '✗ 刷新页面再试';
+    } else {
+      fitBtn.textContent = '✓ ' + fit.w + '×' + fit.h;
+    }
+    setTimeout(() => { fitBtn.textContent = '📐 画面比例'; }, 2000);
+  };
+
   const container = w.container;
   container.style.width = '100%';
   container.style.height = '100%';
 
   mask.appendChild(container);
   mask.appendChild(applyBtn);
+  mask.appendChild(fitBtn);
   mask.appendChild(close);
   document.body.appendChild(mask);
 

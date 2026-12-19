@@ -733,15 +733,26 @@
     }, 1800);
   }
 
+  function applySize(w0, h0, btn) {
+    if (!(w0 > 0) || !(h0 > 0)) { toast(btn, "读不到尺寸"); return null; }
+    var got = sizeFor(w0, h0);
+    if (!got) { toast(btn, "找不到宽度/高度"); return null; }
+    store(got.pair[0], got.w);
+    store(got.pair[1], got.h);
+    toast(btn, "✓ " + got.w + "×" + got.h);
+    return { w: got.w, h: got.h };
+  }
+
+  // 给 3D 摆姿势面板用：按给定宽高比设置出图尺寸（面积不变），返回 {w,h}
+  window.arkvFitToSize = function (w0, h0) {
+    return applySize(Number(w0) || 0, Number(h0) || 0, null);
+  };
+
   function apply(slot, src, btn) {
     if (!src) { toast(btn, "槽里还没图"); return false; }
     var probe = new Image();
     probe.onload = function () {
-      var got = sizeFor(probe.naturalWidth, probe.naturalHeight);
-      if (!got) { toast(btn, "找不到宽度/高度"); return; }
-      store(got.pair[0], got.w);
-      store(got.pair[1], got.h);
-      toast(btn, "✓ " + got.w + "×" + got.h);
+      applySize(probe.naturalWidth, probe.naturalHeight, btn);
     };
     probe.onerror = function () { toast(btn, "读不到图片尺寸"); };
     probe.src = src;
