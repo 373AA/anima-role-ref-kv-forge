@@ -13,6 +13,7 @@
 
 import contextlib
 import hashlib
+import math
 import os
 import sys
 import time
@@ -51,6 +52,12 @@ ADAPTER_PREFIX = "diffusion_model.blocks."
 STATE = {
     "enabled": False,
     "ref_kv": None,
+    # 按 token 网格索引的参考 KV：{(h_tokens, w_tokens): [每块 (k, v) 或 None]}
+    # 高清修复（Hires.fix）第二遍的分辨率不同，RoPE 位置必须按那一遍的网格重建，
+    # 否则参考图会被按基础分辨率的位置塞进更大画布，引导偏掉。
+    "ref_kv_map": None,
+    "seen_seq": None,
+    "nan_logged": False,
     "adapter_path": None,
     "applied": 0,
     "message": "",
@@ -268,8 +275,22 @@ def _patch_attention():
             record = STATE.get("capture")
             if record is not None:
                 record[idx] = (k.detach(), v.detach())
-            ref_kv = STATE.get("ref_kv")
-            # 某一层可能是 None：表示该 block 不注入参考（用于分层注入）
+            seq = int(k.shape[1])
+            kv_map = STATE.get("ref_kv_map")
+            ref_kv = None
+            if kv_map:
+                seen = STATE.get("seen_seq")
+                if seen is not None and seq not in seen:
+                    seen.add(seq)
+                    known = any(h * w == seq for (h, w) in kv_map)
+                    log(f"注意力 token {seq}（{len(kv_map)} 套参考 KV："
+                        f"{'命中' if known else '不匹配，本次不注入'}）")
+                for (gh, gw), kv in kv_map.items():
+                    if gh * gw == seq:
+                        ref_kv = kv
+                        break
+            elif STATE.get("ref_kv") is not None:
+                ref_kv = STATE.get("ref_kv")
             if ref_kv is not None and idx < len(ref_kv) and ref_kv[idx] is not None:
                 rk, rv = ref_kv[idx]
                 if rk.device != k.device:
@@ -1063,8 +1084,9 @@ class Script(scripts.Script):
 
     def process(self, p, enabled, ref_image, pose_image, adapter, strength, megapixels, status,
                 style, costume_text, recipe_text):
-        log(f"process 开始 enabled={enabled} 遗留hooks={len(STATE.get('hooks') or [])} 遗留ref_kv={STATE.get('ref_kv') is not None}")
-        STATE.update(enabled=False, ref_kv=None, message="", kv_bad=None)
+        log(f"process 开始 enabled={enabled} 遗留hooks={len(STATE.get('hooks') or [])} 遗留ref_kv={STATE.get('ref_kv') is not None or STATE.get('ref_kv_map') is not None}")
+        STATE.update(enabled=False, ref_kv=None, ref_kv_map=None, seen_seq=None,
+                     nan_logged=False, message="", kv_bad=None)
         net = get_anima_net()
         if net is not None:
             restore_lora(net)
@@ -1107,7 +1129,7 @@ class Script(scripts.Script):
         log(f"postprocess 清理，移除 hooks={len(STATE.get('hooks') or [])}")
         bad = STATE.get("kv_bad")
         _report_black_images(processed, bad)
-        STATE.update(enabled=False, ref_kv=None, capture=None)
+        STATE.update(enabled=False, ref_kv=None, ref_kv_map=None, seen_seq=None, capture=None)
         net = get_anima_net()
         if net is not None:
             restore_lora(net)
@@ -1277,6 +1299,73 @@ def _build_kv_checked(label, net, latent, empty, target_tokens, *, pose):
     return None
 
 
+def _kv_peak(kv):
+    """参考 KV 的最大绝对值：太大意味着注意力的 q·k 会在 fp16 下溢出成 NaN。"""
+    peak = 0.0
+    for item in kv or []:
+        if item is None:
+            continue
+        for t in item:
+            try:
+                peak = max(peak, float(t.abs().max()))
+            except Exception:
+                pass
+    return peak
+
+
+def _watch_nan(p):
+    """每步采样前瞄一眼 latent：出现 NaN/Inf 立刻记账，黑图才有据可查。"""
+    if not STATE.get("enabled") or STATE.get("nan_logged"):
+        return
+    x = getattr(p, "x", None)
+    if x is None:
+        return
+    try:
+        if not torch.isfinite(x).all():
+            STATE["nan_logged"] = True
+            log("采样中 latent 出现 NaN/Inf（第 "
+                f"{getattr(p, 'step', -1)} 步，网格 {tuple(x.shape[-2:])}，{_vram_note()}）")
+    except Exception:
+        pass
+
+
+def _target_grids(p):
+    """本次要注入的 token 网格：(基础分辨率, 高清修复分辨率)。
+
+    Forge 的高清修复是同一份 p 上的第二遍采样，token 网格比第一遍大；
+    参考 K/V 是带 RoPE 位置烘焙出来的，第二遍必须按更大的网格重建，
+    否则等于把参考图按基础分辨率的坐标塞进大画布。
+
+    目标尺寸必须照抄 Forge 的 sRound（按 opts.res_step 对齐），
+    否则 1344×1.5=2016 会被我们当成 2016，而 Forge 实际输出 2048，网格对不上。
+    """
+    h = int(getattr(p, "height", 0) or 1024)
+    w = int(getattr(p, "width", 0) or 1024)
+    grids = [(max(1, h // 16), max(1, w // 16))]
+    if getattr(p, "enable_hr", False):
+        hx = int(getattr(p, "hr_upscale_to_x", 0) or 0)
+        hy = int(getattr(p, "hr_upscale_to_y", 0) or 0)
+        if not (hx and hy):
+            step = int(getattr(shared.opts, "res_step", 8) or 8)
+
+            def _round(v):
+                return int(math.floor(v / step + 0.5) * step)
+
+            scale = float(getattr(p, "hr_scale", 1.0) or 1.0)
+            rx = int(getattr(p, "hr_resize_x", 0) or 0)
+            ry = int(getattr(p, "hr_resize_y", 0) or 0)
+            if rx or ry:
+                hx = rx or _round(w * (ry / max(h, 1)))
+                hy = ry or _round(h * (rx / max(w, 1)))
+            else:
+                hx, hy = _round(w * scale), _round(h * scale)
+        g = (max(1, hy // 16), max(1, hx // 16))
+        if g != grids[0]:
+            grids.append(g)
+            log(f"检测到高清修复：第二遍 {hx}x{hy} → 网格 {g[0]}x{g[1]}（额外重建一套参考 KV）")
+    return grids
+
+
 def _run_core(p, net, ref_image, pose_image, adapter, strength, megapixels):
     if net is None:
         STATE["message"] = "当前模型不是 Anima，跳过"
@@ -1332,21 +1421,38 @@ def _run_core(p, net, ref_image, pose_image, adapter, strength, megapixels):
 
     role_latent = pil_to_latent(ref_image, mp) if ref_image is not None else None
     pose_latent = pil_to_latent(pose_image, mp) if pose_image is not None else None
-    target_tokens = (p.height // 16, p.width // 16) if hasattr(p, "height") else (76, 52)
 
-    role_kv = (
-        _build_kv_checked("人像", net, role_latent, empty, target_tokens, pose=False)
-        if role_latent is not None else None
-    )
-    pose_kv = (
-        _build_kv_checked("姿势", net, pose_latent, empty, target_tokens, pose=True)
-        if pose_latent is not None else None
-    )
+    grids = _target_grids(p)
+    target_tokens = grids[0]
+    log("注入网格：" + "、".join(f"{h}x{w}" for (h, w) in grids)
+        + (f"（{len(grids)} 套：基础 + 高清修复）" if len(grids) > 1 else ""))
 
-    if role_latent is not None and pose_latent is not None and role_kv is None and pose_kv is None:
-        STATE["message"] = "参考 KV 全是 NaN/Inf，已跳过注入（多半是显存被挤爆，可关闭多余的 Forge / 3D 服务后重试）"
-        log(STATE["message"])
-        return
+    kv_map = {}
+    first_role = first_pose = None
+    for (gh, gw) in grids:
+        role_kv = (
+            _build_kv_checked("人像", net, role_latent, empty, (gh, gw), pose=False)
+            if role_latent is not None else None
+        )
+        pose_kv = (
+            _build_kv_checked("姿势", net, pose_latent, empty, (gh, gw), pose=True)
+            if pose_latent is not None else None
+        )
+        if (gh, gw) == target_tokens:
+            first_role, first_pose = role_kv, pose_kv
+        if role_kv is None and pose_kv is None:
+            continue
+        depth = _pose_block_depth(len(pose_kv) if pose_kv is not None else 0)
+        merged = _merge_ref_kv(role_kv, pose_kv, depth)
+        kv_map[(gh, gw)] = [None if kv is None else (kv[0].cpu(), kv[1].cpu()) for kv in merged]
+        log(f"网格 {gh}x{gw} 参考 KV 峰值 {_kv_peak(merged):.1f}")
+
+    role_kv, pose_kv = first_role, first_pose
+    if not kv_map:
+        if role_latent is not None and pose_latent is not None:
+            STATE["message"] = "参考 KV 全是 NaN/Inf，已跳过注入（多半是显存被挤爆，可关闭多余的 Forge / 3D 服务后重试）"
+            log(STATE["message"])
+            return
     if pose_latent is not None and pose_kv is None:
         STATE["message"] = "姿势槽 KV 数值修不好（NaN/Inf），本次姿势不生效：多半是显存临界，降分辨率 / 减 LoRA 后重试"
         log(STATE["message"])
@@ -1366,9 +1472,13 @@ def _run_core(p, net, ref_image, pose_image, adapter, strength, megapixels):
 
     active = sum(1 for kv in ref_kv if kv is not None)
     STATE.update(enabled=True,
-                 ref_kv=[None if kv is None else (kv[0].cpu(), kv[1].cpu()) for kv in ref_kv],
+                 ref_kv=None,
+                 ref_kv_map=kv_map or None,
+                 seen_seq=set(),
+                 nan_logged=False,
                  adapter_path=adapter_path, applied=applied,
-                 message=f"参考就绪（{note}）：{active}/{len(ref_kv)} 块，{applied} 层 LoRA")
+                 message=f"参考就绪（{note}）：{active}/{len(ref_kv)} 块，{applied} 层 LoRA"
+                         + (f"，{len(kv_map)} 套网格" if len(kv_map) > 1 else ""))
     log(STATE["message"])
 
 
@@ -1406,6 +1516,7 @@ try:
             True, "用姿势槽时自动补景别（提示词里没写 full body / cowboy shot 等时才补）", section=section))
 
     script_callbacks.on_ui_settings(on_ui_settings)
+    script_callbacks.on_cfg_denoiser(_watch_nan)
     script_callbacks.on_script_unloaded(on_script_unloaded)
 except Exception:
     log("script_callbacks 注册失败")
