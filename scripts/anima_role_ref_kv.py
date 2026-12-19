@@ -15,6 +15,7 @@ import contextlib
 import hashlib
 import os
 import sys
+import time
 import traceback
 
 import numpy as np
@@ -72,10 +73,36 @@ STATE = {
 }
 
 _PATCHED = {"done": False}
+_LOG_PATH = None
+
+
+def _log_path():
+    """日志同时落盘：控制台重定向经常失效，黑图这类偶发故障只能靠文件回查。"""
+    global _LOG_PATH
+    if _LOG_PATH is None:
+        try:
+            cache = os.path.join(_EXT_DIR, "arkv", "cache")
+            os.makedirs(cache, exist_ok=True)
+            _LOG_PATH = os.path.join(cache, "arkv.log")
+        except Exception:
+            _LOG_PATH = ""
+    return _LOG_PATH
 
 
 def log(msg):
     print(f"[Anima RoleRefKV] {msg}", flush=True)
+    try:
+        path = _log_path()
+        if path:
+            if os.path.isfile(path) and os.path.getsize(path) > 2 * 1024 * 1024:
+                try:
+                    os.replace(path, path + ".1")
+                except Exception:
+                    pass
+            with open(path, "a", encoding="utf-8") as fh:
+                fh.write("{0} {1}\n".format(time.strftime("%Y-%m-%d %H:%M:%S"), msg))
+    except Exception:
+        pass
 
 
 # ----------------------------------------------------------------------------
@@ -990,8 +1017,8 @@ class Script(scripts.Script):
                                       label="Adapter（models/Lora）")
                 strength = gr.Slider(0.0, 2.0, value=1.0, step=0.05, label="参考强度",
                                      info="0.6 失效 · 1.0 起效 · >1.2 只增失真不加跟随")
-                megapixels = gr.Slider(0.1, 2.0, value=0.5625, step=0.01, label="参考图面积上限（MP）",
-                                       info="别当强度用：1.0 会占满画布、挤构图")
+                megapixels = gr.Slider(0.1, 2.0, value=1.0, step=0.01, label="参考图面积上限（MP）",
+                                       info="低于出图面积会被缩小丢细节；默认由设置里的「参考图不缩小」自动跟随出图")
             recipe_text = gr.Textbox(label="配方摘要", interactive=False, lines=1)
             status = gr.Textbox(label="状态", interactive=False, lines=2)
 
@@ -1078,10 +1105,36 @@ class Script(scripts.Script):
     def postprocess(self, p, processed, enabled, ref_image, pose_image, adapter, strength, megapixels,
                     status, style, costume_text, recipe_text):
         log(f"postprocess 清理，移除 hooks={len(STATE.get('hooks') or [])}")
+        bad = STATE.get("kv_bad")
+        _report_black_images(processed, bad)
         STATE.update(enabled=False, ref_kv=None, capture=None)
         net = get_anima_net()
         if net is not None:
             restore_lora(net)
+
+
+def _report_black_images(processed, kv_bad=None):
+    """出图全黑时把原因写进日志，别让"黑图"变成无头案。
+
+    实测：黑图不是白模/参考图造成的（同一张白模 12 组对照全部正常），
+    而是采样中途 KV 注入把显存顶到 fp16 溢出 → 注意力全 NaN → 整张 0。
+    这类故障是随机的，只靠"事前检查 KV"抓不全，所以生成后再验一次。
+    """
+    images = getattr(processed, "images", None) or []
+    black = 0
+    for im in images:
+        try:
+            arr = np.asarray(im.convert("RGB"))
+            if int(arr.max()) <= 4:
+                black += 1
+        except Exception:
+            continue
+    if not black:
+        return
+    why = "姿势/人像 KV 注入把显存顶到临界（fp16 NaN）" if kv_bad is None else f"KV 数值异常（{kv_bad} 路）"
+    log(f"本次 {black}/{len(images)} 张出图全黑：{why}，{_vram_note()}。"
+        f"建议：降出图分辨率、减少同时挂的 LoRA、关掉多余的 3D/Forge 进程后重试")
+    STATE["message"] = "本次出图全黑（显存临界 NaN），详见 arkv/cache/arkv.log"
 
 
 @contextlib.contextmanager
@@ -1127,6 +1180,38 @@ def _merge_ref_kv(role_kv, pose_kv, pose_depth):
     return merged
 
 
+def _kv_sanitize(kv, limit=6000.0):
+    """把参考 KV 里的 NaN/Inf 就地修掉，并把幅值夹到有限范围。
+
+    参考前向是在「显存刚好够用」时跑的：一旦 fp16 累加溢出，捕获到的 k/v 会出现
+    NaN/Inf，注意力全 NaN → 出图纯黑。之前只能整路丢掉（表现为"姿势槽不起作用"
+    或干脆黑图），这里先做一次 nan_to_num + clamp，把"丢整路"降级成"修数值"。
+    返回 (修好的 kv, 修过的张量数)。
+    """
+    if kv is None:
+        return kv, 0
+    fixed = 0
+    out = []
+    for item in kv:
+        if item is None:
+            out.append(None)
+            continue
+        k, v = item
+        pair = []
+        for t in (k, v):
+            if t is None:
+                pair.append(None)
+                continue
+            if not torch.isfinite(t).all():
+                fixed += 1
+                t = torch.nan_to_num(t.detach().float(), nan=0.0,
+                                     posinf=limit, neginf=-limit)
+                t = t.clamp(-limit, limit)
+            pair.append(t)
+        out.append((pair[0], pair[1]))
+    return out, fixed
+
+
 def _kv_bad_block(kv):
     """参考 KV 里出现 NaN/Inf 时返回第一个出问题的 block 号，否则 None。
 
@@ -1156,10 +1241,15 @@ def _vram_note():
 
 
 def _build_kv_checked(label, net, latent, empty, target_tokens, *, pose):
-    """构建参考 KV；出现 NaN/Inf 就清一次缓存重算，仍坏则放弃这一路。"""
+    """构建参考 KV；出现 NaN/Inf 先数值修复，修不好再清缓存重算，最后才放弃这一路。"""
     if latent is None:
         return None
     kv = build_ref_kv(net, latent, empty, target_tokens, pose=pose)
+    kv, fixed = _kv_sanitize(kv)
+    if fixed:
+        log(f"{label}参考 KV 里有 {fixed} 个张量含 NaN/Inf，已按 nan_to_num+clamp 修好（{_vram_note()}）")
+        if _kv_bad_block(kv) is None:
+            return kv
     bad = _kv_bad_block(kv)
     if bad is None:
         return kv
@@ -1176,9 +1266,10 @@ def _build_kv_checked(label, net, latent, empty, target_tokens, *, pose):
         log(f"重算前重新加载模型失败（继续尝试）：{exc}")
 
     kv = build_ref_kv(net, latent, empty, target_tokens, pose=pose)
+    kv, fixed = _kv_sanitize(kv)
     bad = _kv_bad_block(kv)
     if bad is None:
-        log(f"{label}参考 KV 重算正常（{_vram_note()}）")
+        log(f"{label}参考 KV 重算正常（修复 {fixed} 个张量，{_vram_note()}）")
         return kv
 
     STATE["kv_bad"] = label
@@ -1227,8 +1318,20 @@ def _run_core(p, net, ref_image, pose_image, adapter, strength, megapixels):
     log(f"LoRA 注入完成：{applied} 个权重")
 
     log("VAE 编码参考图...")
-    role_latent = pil_to_latent(ref_image, float(megapixels)) if ref_image is not None else None
-    pose_latent = pil_to_latent(pose_image, float(megapixels)) if pose_image is not None else None
+    # 参考图分辨率：默认不缩小到低于出图面积（实测 0.5625 MP 会把 1024x1344 的白模
+    # 压到 656x864 → token 54x41，再被拉伸到出图的 84x64 网格，姿势细节被磨平）。
+    mp = float(megapixels)
+    if getattr(shared.opts, "arkv_ref_fullres", True):
+        out_w = int(getattr(p, "width", 0) or 0)
+        out_h = int(getattr(p, "height", 0) or 0)
+        if out_w and out_h:
+            out_mp = (out_w * out_h) / 1048576.0
+            if out_mp > mp + 1e-6:
+                log(f"参考图不缩小：MP {mp:.2f} → {out_mp:.2f}（跟随出图 {out_w}x{out_h}）")
+                mp = out_mp
+
+    role_latent = pil_to_latent(ref_image, mp) if ref_image is not None else None
+    pose_latent = pil_to_latent(pose_image, mp) if pose_image is not None else None
     target_tokens = (p.height // 16, p.width // 16) if hasattr(p, "height") else (76, 52)
 
     role_kv = (
@@ -1244,6 +1347,9 @@ def _run_core(p, net, ref_image, pose_image, adapter, strength, megapixels):
         STATE["message"] = "参考 KV 全是 NaN/Inf，已跳过注入（多半是显存被挤爆，可关闭多余的 Forge / 3D 服务后重试）"
         log(STATE["message"])
         return
+    if pose_latent is not None and pose_kv is None:
+        STATE["message"] = "姿势槽 KV 数值修不好（NaN/Inf），本次姿势不生效：多半是显存临界，降分辨率 / 减 LoRA 后重试"
+        log(STATE["message"])
 
     pose_depth = _pose_block_depth(len(pose_kv) if pose_kv is not None else 0)
     ref_kv = _merge_ref_kv(role_kv, pose_kv, pose_depth)
@@ -1293,7 +1399,9 @@ try:
             28, "姿势流注入块数（越小越只留几何，越大越会把发型/发色带进画面）",
             gr.Slider, {"minimum": 1, "maximum": 28, "step": 1}, section=section))
         shared.opts.add_option("anima_refkv_mp", shared.OptionInfo(
-            0.5625, "参考面积上限（MP）", gr.Slider, {"minimum": 0.1, "maximum": 2.0, "step": 0.01}, section=section))
+            1.0, "参考面积上限（MP）", gr.Slider, {"minimum": 0.1, "maximum": 2.0, "step": 0.01}, section=section))
+        shared.opts.add_option("arkv_ref_fullres", shared.OptionInfo(
+            True, "参考图不缩小（自动跟随出图面积，避免姿势细节被磨平）", section=section))
         shared.opts.add_option("arkv_auto_framing", shared.OptionInfo(
             True, "用姿势槽时自动补景别（提示词里没写 full body / cowboy shot 等时才补）", section=section))
 
