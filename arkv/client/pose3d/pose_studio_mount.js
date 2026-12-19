@@ -33,19 +33,28 @@ function captureSession(w) {
     }
     cur.prompt = poses[idx] && poses[idx].prompt ? poses[idx].prompt : '';
     poses[idx] = cur;
+
+    // 整份设置：exportParams 全量（背景图单独处理，base64 太大会顶爆 5MB 配额）
+    const ep = {};
+    Object.keys(w.exportParams || {}).forEach((k) => {
+      if (k !== 'background_url') ep[k] = w.exportParams[k];
+    });
+    let bg = w.exportParams && w.exportParams.background_url
+      ? String(w.exportParams.background_url) : null;
+    if (bg && bg.length > 300000) bg = null;
+
     return {
-      v: 1,
+      v: 2,
       at: Date.now(),
       activeTab: idx,
       poses,
       prompts: poses.map((p) => String((p && p.prompt) || '')),
-      exportParams: {
-        view_width: w.exportParams && w.exportParams.view_width,
-        view_height: w.exportParams && w.exportParams.view_height,
-        bg_color: w.exportParams && w.exportParams.bg_color,
-        keepOriginalLighting: w.exportParams && w.exportParams.keepOriginalLighting,
-        output_mode: w.exportParams && w.exportParams.output_mode,
-      },
+      // 体型/性别/年龄/体重/肌肉/骨长… 全在 meshParams
+      mesh: w.meshParams ? { ...w.meshParams } : null,
+      export: ep,
+      lights: Array.isArray(w.lightParams) ? JSON.parse(JSON.stringify(w.lightParams)) : null,
+      lighting_prompts: Array.isArray(w.lightingPrompts) ? w.lightingPrompts.slice() : null,
+      background_url: bg,
     };
   } catch (err) {
     console.warn('[ARKV] 3D 姿势会话快照失败', err);
@@ -79,48 +88,76 @@ function loadSession() {
     const raw = localStorage.getItem(SESSION_KEY);
     if (!raw) return null;
     const data = JSON.parse(raw);
-    if (!data || data.v !== 1 || !Array.isArray(data.poses) || !data.poses.length) return null;
+    if (!data || !Array.isArray(data.poses) || !data.poses.length) return null;
+    if (data.v !== 1 && data.v !== 2) return null;
     return data;
   } catch (err) {
     return null;
   }
 }
 
-function restoreSession(w, data) {
-  try {
-    w.poses = data.poses.map((p) => ({ ...(p || {}) }));
-    w.posePrompts = (Array.isArray(data.prompts) && data.prompts.length === w.poses.length)
-      ? data.prompts.slice()
-      : w.poses.map((p) => String((p && p.prompt) || ''));
-    w.activeTab = Math.max(0, Math.min(data.activeTab | 0, w.poses.length - 1));
-
-    const ep = data.exportParams || {};
-    ["view_width", "view_height", "bg_color", "keepOriginalLighting", "output_mode"].forEach((k) => {
-      if (ep[k] !== undefined && ep[k] !== null && w.exportParams) w.exportParams[k] = ep[k];
-    });
-
-    const pose = w.poses[w.activeTab] || {};
-    if (w.viewer && typeof w.viewer.setPose === 'function') w.viewer.setPose(pose, true);
-
-    const cp = pose.cameraParams;
-    if (cp && w.exportParams) {
-      w.exportParams.cam_offset_x = cp.offset_x || 0;
-      w.exportParams.cam_offset_y = cp.offset_y || 0;
-      w.exportParams.cam_zoom = cp.zoom || 1.0;
-      w.exportParams.cam_yaw_deg = cp.yaw_deg || 0;
-      w.exportParams.cam_pitch_deg = cp.pitch_deg || 0;
-    }
-    if (typeof w.syncCameraWidgets === 'function') w.syncCameraWidgets();
-    if (typeof w.updateRotationSliders === 'function') w.updateRotationSliders();
-    if (typeof w.updateCaptureCameraPreview === 'function') w.updateCaptureCameraPreview();
-    if (typeof w.updateTabs === 'function') w.updateTabs();
-    if (typeof w.syncPromptFieldToActiveTab === 'function') w.syncPromptFieldToActiveTab();
-    console.log('[ARKV] 已恢复上次的 3D 姿势会话：页签', w.activeTab + 1, '/', w.poses.length);
-    return true;
-  } catch (err) {
-    console.warn('[ARKV] 3D 姿势会话恢复失败', err);
-    return false;
+/** v1 老快照（只有姿势+少量导出参数）：保持兼容，别让升级丢掉上次的姿势。 */
+function restoreSessionV1(w, data) {
+  w.poses = data.poses.map((p) => ({ ...(p || {}) }));
+  w.posePrompts = (Array.isArray(data.prompts) && data.prompts.length === w.poses.length)
+    ? data.prompts.slice()
+    : w.poses.map((p) => String((p && p.prompt) || ''));
+  w.activeTab = Math.max(0, Math.min(data.activeTab | 0, w.poses.length - 1));
+  const ep = data.exportParams || {};
+  ["view_width", "view_height", "bg_color", "keepOriginalLighting", "output_mode"].forEach((k) => {
+    if (ep[k] !== undefined && ep[k] !== null && w.exportParams) w.exportParams[k] = ep[k];
+  });
+  const pose = w.poses[w.activeTab] || {};
+  if (w.viewer && typeof w.viewer.setPose === 'function') w.viewer.setPose(pose, true);
+  const cp = pose.cameraParams;
+  if (cp && w.exportParams) {
+    w.exportParams.cam_offset_x = cp.offset_x || 0;
+    w.exportParams.cam_offset_y = cp.offset_y || 0;
+    w.exportParams.cam_zoom = cp.zoom || 1.0;
+    w.exportParams.cam_yaw_deg = cp.yaw_deg || 0;
+    w.exportParams.cam_pitch_deg = cp.pitch_deg || 0;
   }
+  if (typeof w.syncCameraWidgets === 'function') w.syncCameraWidgets();
+  if (typeof w.updateRotationSliders === 'function') w.updateRotationSliders();
+  if (typeof w.updateCaptureCameraPreview === 'function') w.updateCaptureCameraPreview();
+  if (typeof w.updateTabs === 'function') w.updateTabs();
+  if (typeof w.syncPromptFieldToActiveTab === 'function') w.syncPromptFieldToActiveTab();
+}
+
+/**
+ * v2：整份设置回填。
+ * 把快照拼成 Pose Studio 自己的 `pose_data` 结构，再交给 loadFromNode() 还原——
+ * 体型（性别/年龄/体重/肌肉/骨长）、导出参数、灯光、页签、皮肤模式、界面模式、
+ * 背景图都由它按上游逻辑恢复，比我们逐项 set 更不容易漏。
+ */
+function restoreSession(w, data) {
+  if (!data || data.v !== 2) {
+    restoreSessionV1(w, data);
+    return true;
+  }
+  const payload = {
+    mesh: data.mesh || undefined,
+    export: data.export || undefined,
+    poses: data.poses,
+    lights: data.lights || undefined,
+    activeTab: data.activeTab,
+    lighting_prompts: data.lighting_prompts || undefined,
+    background_url: data.background_url || null,
+  };
+  const node = w.node || (w.node = { widgets: [] });
+  if (!Array.isArray(node.widgets)) node.widgets = [];
+  let pw = node.widgets.find((x) => x && x.name === 'pose_data');
+  if (!pw) { pw = { name: 'pose_data', value: '' }; node.widgets.push(pw); }
+  pw.value = JSON.stringify(payload);
+
+  if (typeof w.loadFromNode === 'function') {
+    w.loadFromNode();          // 内部已含 updateTabs / 皮肤 / 界面模式 / loadModel
+  } else {
+    restoreSessionV1(w, data);
+  }
+  if (typeof w.syncCameraWidgets === 'function') w.syncCameraWidgets();
+  console.log('[ARKV] 已恢复上次的 3D 会话：页签', (w.activeTab | 0) + 1, '/', (w.poses || []).length);
+  return true;
 }
 
 window.arkvPoseStudioReset = function () {
