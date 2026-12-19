@@ -20,6 +20,7 @@ let i18n = null;
 
 let widget = null;
 let autosaveTimer = null;
+let detachImageImport = null;
 
 function captureSession(w) {
   try {
@@ -160,8 +161,138 @@ function restoreSession(w, data) {
   return true;
 }
 
-window.arkvPoseStudioReset = function () {
+/** 从 DataTransfer / 剪贴板里挑出第一张图片文件。 */
+function pickImageFile(dt) {
+  if (!dt) return null;
   try {
+    if (dt.files && dt.files.length) {
+      const direct = [...dt.files].find((f) => /^image\//.test(f.type || ''));
+      if (direct) return direct;
+    }
+    if (dt.items && dt.items.length) {
+      for (const it of [...dt.items]) {
+        if (it && it.kind === 'file' && /^image\//.test(it.type || '')) {
+          const f = it.getAsFile();
+          if (f) return f;
+        }
+      }
+    }
+  } catch (err) {
+    console.warn('[ARKV] 读取拖入/粘贴的图片失败', err);
+  }
+  return null;
+}
+
+/**
+ * 拖入 / Ctrl+V 粘贴图片 → 直接当姿势参考解析。
+ * 面板里的「导入」按钮原本只能点开文件选择框，截图和右键图片都得先存盘，太绕。
+ * 返回一个解绑函数，关面板时调用，避免监听挂在 document 上不走。
+ */
+function attachImageImport(w, mask) {
+  // 幂等：面板可能被重复打开，先把上一轮遗留的 UI 清干净，避免叠出两份
+  document.querySelectorAll('.arkv-pose-drop-ui').forEach((n) => n.remove());
+
+  const toast = document.createElement('div');
+  toast.className = 'arkv-pose-drop-ui';
+  toast.style.cssText = [
+    'position:fixed', 'left:50%', 'top:16px', 'transform:translateX(-50%)', 'z-index:100001',
+    'padding:8px 16px', 'border-radius:9px', 'background:rgba(20,16,30,.94)',
+    'border:1px solid #e06a95', 'color:#ffe8f0', 'font-size:13px', 'font-weight:600',
+    'box-shadow:0 8px 22px rgba(0,0,0,.35)', 'display:none', 'pointer-events:none',
+  ].join(';');
+  document.body.appendChild(toast);
+  let hideTimer = null;
+  const say = (text, ms = 2400) => {
+    toast.textContent = text;
+    toast.style.display = 'block';
+    if (hideTimer) clearTimeout(hideTimer);
+    hideTimer = setTimeout(() => { toast.style.display = 'none'; }, ms);
+  };
+
+  const overlay = document.createElement('div');
+  overlay.className = 'arkv-pose-drop-ui';
+  overlay.style.cssText = [
+    'position:fixed', 'inset:0', 'z-index:99999', 'display:none',
+    'align-items:center', 'justify-content:center', 'pointer-events:none',
+    'background:rgba(11,14,19,.55)', 'border:2px dashed #e06a95',
+    'color:#fff', 'font-size:19px', 'font-weight:700', 'letter-spacing:.5px',
+  ].join(';');
+  overlay.textContent = '松开鼠标：用这张图摆姿势';
+  document.body.appendChild(overlay);
+
+  const tip = document.createElement('div');
+  tip.className = 'arkv-pose-drop-ui';
+  tip.style.cssText = [
+    'position:fixed', 'left:12px', 'bottom:12px', 'z-index:100000', 'pointer-events:none',
+    'padding:5px 10px', 'border-radius:7px', 'background:rgba(20,16,30,.72)',
+    'border:1px solid rgba(224,106,149,.35)', 'color:#d9cfe8', 'font-size:11px',
+  ].join(';');
+  tip.textContent = '拖入图片 或 Ctrl+V 粘贴 → 自动摆姿势';
+  document.body.appendChild(tip);
+
+  const run = async (file) => {
+    if (!file) return;
+    overlay.style.display = 'none';
+    if (!w.viewer || typeof w.viewer.isInitialized !== 'function' || !w.viewer.isInitialized()) {
+      say('3D 视图还没准备好，稍等一下', 3000);
+      return;
+    }
+    say('正在用这张图解析姿势…', 8000);
+    try {
+      await w.importImageAsPose(file);
+      say('✓ 已按图片摆好姿势');
+      saveSession(w);
+    } catch (err) {
+      console.error('[ARKV] 拖入/粘贴图片解析失败', err);
+      say('导入失败：' + (err && err.message ? err.message : err), 4200);
+    }
+  };
+
+  const isFileDrag = (e) => {
+    const types = e && e.dataTransfer ? [...(e.dataTransfer.types || [])] : [];
+    return types.includes('Files');
+  };
+
+  const onDragOver = (e) => {
+    if (!isFileDrag(e)) return;          // 姿势库里拖条目不算，交给上游
+    e.preventDefault();
+    e.stopPropagation();
+    if (e.dataTransfer) e.dataTransfer.dropEffect = 'copy';
+    overlay.style.display = 'flex';
+  };
+  const onDragLeave = () => { overlay.style.display = 'none'; };
+  const onDrop = async (e) => {
+    if (!isFileDrag(e)) return;
+    const file = pickImageFile(e.dataTransfer);
+    if (!file) { overlay.style.display = 'none'; return; }
+    e.preventDefault();
+    e.stopPropagation();
+    await run(file);
+  };
+  const onPaste = async (e) => {
+    const file = pickImageFile(e.clipboardData);
+    if (!file) return;
+    e.preventDefault();
+    await run(file);
+  };
+
+  mask.addEventListener('dragover', onDragOver, true);
+  mask.addEventListener('dragleave', onDragLeave, true);
+  mask.addEventListener('drop', onDrop, true);
+  // paste 必须挂 document：焦点在面板里任意位置（含 canvas）都能收到
+  document.addEventListener('paste', onPaste, true);
+
+  return () => {
+    mask.removeEventListener('dragover', onDragOver, true);
+    mask.removeEventListener('dragleave', onDragLeave, true);
+    mask.removeEventListener('drop', onDrop, true);
+    document.removeEventListener('paste', onPaste, true);
+    if (hideTimer) clearTimeout(hideTimer);
+    document.querySelectorAll('.arkv-pose-drop-ui').forEach((n) => n.remove());
+  };
+}
+
+window.arkvPoseStudioReset = function () {  try {
     localStorage.removeItem(SESSION_KEY);
     console.log('[ARKV] 3D 姿势会话已清空，下次打开是新人偶');
   } catch (err) {
@@ -281,6 +412,7 @@ export async function openPoseStudio(opts = {}) {
     // 关面板前先记住姿势，下次打开接着摆（localStorage 那个坑专门治这个）
     if (autosaveTimer) { clearInterval(autosaveTimer); autosaveTimer = null; }
     if (widget) saveSession(widget);
+    if (detachImageImport) { try { detachImageImport(); } catch (err) { /* ignore */ } detachImageImport = null; }
     // 彻底销毁：监听 / 定时器 / 观察器 / WebGL / morph worker 全断掉，下次开面板重新 build
     try { if (widget && typeof widget.dispose === 'function') widget.dispose(); } catch (err) { console.warn('[ARKV] Pose Studio 清理失败', err); }
     widget = null;
@@ -358,6 +490,10 @@ export async function openPoseStudio(opts = {}) {
   mask.appendChild(applyBtn);
   mask.appendChild(close);
   document.body.appendChild(mask);
+
+  // 拖入 / Ctrl+V：把图片直接交给 Pose Studio 解析成姿势
+  if (detachImageImport) { try { detachImageImport(); } catch (err) { /* ignore */ } }
+  detachImageImport = attachImageImport(w, mask);
 
   if (i18n) i18n.initPoseI18n(mask);
 
