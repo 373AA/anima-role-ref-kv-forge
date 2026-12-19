@@ -10,10 +10,127 @@
 
 const MASK_ID = 'arkv-pose-full';
 
+// 面板关掉再开要接上次的活儿：姿势 / 机位 / 页签全存 localStorage。
+// 之前每次关闭都 dispose 掉 widget，重开是全新一具人偶，摆好的姿势全丢。
+const SESSION_KEY = 'arkv.poseStudio.session.v1';
+const SESSION_MAX_CHARS = 4 * 1024 * 1024;
+
 // 中文层：用动态 import 带时间戳，避免 ESM 复用旧模块实例
 let i18n = null;
 
 let widget = null;
+let autosaveTimer = null;
+
+function captureSession(w) {
+  try {
+    if (!w || !w.viewer || typeof w.viewer.getPose !== 'function') return null;
+    const poses = (Array.isArray(w.poses) && w.poses.length ? w.poses : [{}])
+      .map((p) => ({ ...(p || {}) }));
+    const idx = Math.max(0, Math.min(w.activeTab | 0, poses.length - 1));
+    const cur = w.viewer.getPose() || {};
+    if (!cur.cameraParams && typeof w.currentCameraParams === 'function') {
+      cur.cameraParams = w.currentCameraParams();
+    }
+    cur.prompt = poses[idx] && poses[idx].prompt ? poses[idx].prompt : '';
+    poses[idx] = cur;
+    return {
+      v: 1,
+      at: Date.now(),
+      activeTab: idx,
+      poses,
+      prompts: poses.map((p) => String((p && p.prompt) || '')),
+      exportParams: {
+        view_width: w.exportParams && w.exportParams.view_width,
+        view_height: w.exportParams && w.exportParams.view_height,
+        bg_color: w.exportParams && w.exportParams.bg_color,
+        keepOriginalLighting: w.exportParams && w.exportParams.keepOriginalLighting,
+        output_mode: w.exportParams && w.exportParams.output_mode,
+      },
+    };
+  } catch (err) {
+    console.warn('[ARKV] 3D 姿势会话快照失败', err);
+    return null;
+  }
+}
+
+function saveSession(w) {
+  const data = captureSession(w);
+  if (!data) return false;
+  try {
+    const txt = JSON.stringify(data);
+    if (txt.length > SESSION_MAX_CHARS) {
+      // 姿势太多存不下时只留当前页签，别把整个缓存顶爆
+      data.poses = [data.poses[data.activeTab]];
+      data.prompts = [data.prompts[data.activeTab]];
+      data.activeTab = 0;
+      localStorage.setItem(SESSION_KEY, JSON.stringify(data));
+    } else {
+      localStorage.setItem(SESSION_KEY, txt);
+    }
+    return true;
+  } catch (err) {
+    console.warn('[ARKV] 3D 姿势会话写入失败', err);
+    return false;
+  }
+}
+
+function loadSession() {
+  try {
+    const raw = localStorage.getItem(SESSION_KEY);
+    if (!raw) return null;
+    const data = JSON.parse(raw);
+    if (!data || data.v !== 1 || !Array.isArray(data.poses) || !data.poses.length) return null;
+    return data;
+  } catch (err) {
+    return null;
+  }
+}
+
+function restoreSession(w, data) {
+  try {
+    w.poses = data.poses.map((p) => ({ ...(p || {}) }));
+    w.posePrompts = (Array.isArray(data.prompts) && data.prompts.length === w.poses.length)
+      ? data.prompts.slice()
+      : w.poses.map((p) => String((p && p.prompt) || ''));
+    w.activeTab = Math.max(0, Math.min(data.activeTab | 0, w.poses.length - 1));
+
+    const ep = data.exportParams || {};
+    ["view_width", "view_height", "bg_color", "keepOriginalLighting", "output_mode"].forEach((k) => {
+      if (ep[k] !== undefined && ep[k] !== null && w.exportParams) w.exportParams[k] = ep[k];
+    });
+
+    const pose = w.poses[w.activeTab] || {};
+    if (w.viewer && typeof w.viewer.setPose === 'function') w.viewer.setPose(pose, true);
+
+    const cp = pose.cameraParams;
+    if (cp && w.exportParams) {
+      w.exportParams.cam_offset_x = cp.offset_x || 0;
+      w.exportParams.cam_offset_y = cp.offset_y || 0;
+      w.exportParams.cam_zoom = cp.zoom || 1.0;
+      w.exportParams.cam_yaw_deg = cp.yaw_deg || 0;
+      w.exportParams.cam_pitch_deg = cp.pitch_deg || 0;
+    }
+    if (typeof w.syncCameraWidgets === 'function') w.syncCameraWidgets();
+    if (typeof w.updateRotationSliders === 'function') w.updateRotationSliders();
+    if (typeof w.updateCaptureCameraPreview === 'function') w.updateCaptureCameraPreview();
+    if (typeof w.updateTabs === 'function') w.updateTabs();
+    if (typeof w.syncPromptFieldToActiveTab === 'function') w.syncPromptFieldToActiveTab();
+    console.log('[ARKV] 已恢复上次的 3D 姿势会话：页签', w.activeTab + 1, '/', w.poses.length);
+    return true;
+  } catch (err) {
+    console.warn('[ARKV] 3D 姿势会话恢复失败', err);
+    return false;
+  }
+}
+
+window.arkvPoseStudioReset = function () {
+  try {
+    localStorage.removeItem(SESSION_KEY);
+    console.log('[ARKV] 3D 姿势会话已清空，下次打开是新人偶');
+  } catch (err) {
+    console.warn('[ARKV] 清空会话失败', err);
+  }
+};
 
 async function build() {
   if (widget && widget._disposed) widget = null;   // 上次关面板已经销毁，这里重建
@@ -96,6 +213,8 @@ async function autoImportImage(w, src) {
 }
 
 export async function openPoseStudio(opts = {}) {
+  // 上一次面板可能是被直接移除的（没走关闭），定时器要一并收掉
+  if (autosaveTimer) { clearInterval(autosaveTimer); autosaveTimer = null; }
   document.querySelectorAll('#' + MASK_ID).forEach((n) => n.remove());
 
   const w = await build();
@@ -122,6 +241,9 @@ export async function openPoseStudio(opts = {}) {
   ].join(';');
   close.onclick = () => {
     if (i18n) i18n.destroyPoseI18n();
+    // 关面板前先记住姿势，下次打开接着摆（localStorage 那个坑专门治这个）
+    if (autosaveTimer) { clearInterval(autosaveTimer); autosaveTimer = null; }
+    if (widget) saveSession(widget);
     // 彻底销毁：监听 / 定时器 / 观察器 / WebGL / morph worker 全断掉，下次开面板重新 build
     try { if (widget && typeof widget.dispose === 'function') widget.dispose(); } catch (err) { console.warn('[ARKV] Pose Studio 清理失败', err); }
     widget = null;
@@ -174,6 +296,7 @@ export async function openPoseStudio(opts = {}) {
       // 回填：隐藏按钮的 click() 在 Gradio 4 里不触发 handler，
       // 改成把 Blob 塞进图片组件的 file input，走它自己的上传链路。
       const pushed = await pushToPoseSlots(png);
+      saveSession(w);
 
       applyBtn.textContent = pushed ? '✓ 已填入姿势槽' : '没找到槽位，展开配方面板后重试';
       setTimeout(() => {
@@ -209,6 +332,21 @@ export async function openPoseStudio(opts = {}) {
       console.error('[ARKV] Pose Studio 载入人偶失败', err);
     }
   }
+
+  // 接上次的姿势：人偶和模型都就绪之后再 setPose，否则 viewer 还没初始化，摆了也白摆
+  const savedSession = loadSession();
+  if (savedSession) {
+    const ok = await waitViewerReady(w, 8000);
+    if (ok) {
+      restoreSession(w, savedSession);
+    } else {
+      console.warn('[ARKV] 3D 视图 8s 内没就绪，跳过姿势恢复');
+    }
+  }
+
+  // 边摆边存：4s 一次，避免"摆了半天忘了保存就关掉"
+  if (autosaveTimer) clearInterval(autosaveTimer);
+  autosaveTimer = setInterval(() => saveSession(w), 4000);
 
   // 方便调试：页面里取到当前实例
   window.__arkvPoseWidget = w;
