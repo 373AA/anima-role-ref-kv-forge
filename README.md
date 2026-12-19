@@ -38,6 +38,7 @@ git clone https://github.com/373AA/anima-role-ref-kv-forge.git "$d/webui/extensi
 - 姿势解析权重（SAM 3D Body + BiRefNet + Depth-Anything，约 3.5 GB）不在包里，首次点「导入图片 → 生成姿势」时按 `arkv/models` 自动下载
 - 不想走自动下载：下 [HF 离线模型包](https://huggingface.co/longxianshen/anima-role-ref-kv-models)，解压到 Forge 根目录即对齐全部路径
 - 3D 摆姿势面板可以直接**拖入图片**或 **Ctrl+V 粘贴**当姿势参考（截图不用先存盘）；姿势、体型、机位、灯光等设置会自动记住，关掉重开接着摆
+- 开**高清修复（Hires.fix）**时会按第二遍的实际 token 网格再建一套参考 K/V，两遍都注入；网格对不上就跳过并写日志，不会把参考塞错位置
 
 ### 相关链接
 
