@@ -639,3 +639,170 @@
     document.addEventListener("DOMContentLoaded", scan, { once: true });
   }
 })();
+
+/* 参考图比例 → 出图宽度/高度
+ *
+ * 槽里放好图之后，把「宽度/高度」两个滑块的比值改成参考图的宽高比；
+ * 面积保持不变（1344×640 ↔ 640×1344），这样显存/画质基本不跳。
+ * 两个按钮：① 人像槽 / ② 姿势槽；勾上「自动同步」后换图就会跟着改。
+ * 纯前端，不需要重启 Forge，改完刷新页面即可。
+ */
+(function () {
+  if (window.__arkvFitLoaded) return;
+  window.__arkvFitLoaded = true;
+  window.__arkvFitBuild = "arkv-fit@2026-12-20";
+
+  var STORE = "arkv.fitAspect.auto";
+  var MIN = 512;   // 太小没意义，Forge 滑块下限 64，这里给个可用区间
+  var MAX = 2048;  // Forge 宽高滑块上限
+  var STEP = 8;    // 必须 8 的倍数
+  var slots = [
+    { name: "人像槽", rootId: "arkv_role_image", btnId: "arkv_fit_role", last: null },
+    { name: "姿势槽", rootId: "arkv_pose_image", btnId: "arkv_fit_pose", last: null },
+  ];
+
+  function $(id) { return document.getElementById(id); }
+  function visible(node) { return !!(node && node.offsetParent !== null); }
+
+  function dims() {
+    var pairs = [["txt2img_width", "txt2img_height"], ["img2img_width", "img2img_height"]];
+    for (var i = 0; i < pairs.length; i++) {
+      var a = $(pairs[i][0]), b = $(pairs[i][1]);
+      if (a && b && visible(a) && visible(b)) return [a, b];
+    }
+    return null;
+  }
+
+  function num(root) {
+    var inp = root.querySelector("input");
+    var v = inp ? parseFloat(String(inp.value).replace(/[^\d.]/g, "")) : NaN;
+    return isFinite(v) ? v : 0;
+  }
+
+  function store(root, v) {
+    var inp = root.querySelector("input");
+    if (!inp) return;
+    var setter = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value").set;
+    setter.call(inp, String(v));
+    inp.dispatchEvent(new Event("input", { bubbles: true }));
+    inp.dispatchEvent(new Event("change", { bubbles: true }));
+  }
+
+  function snap(v) {
+    v = Math.round(v / STEP) * STEP;
+    return Math.max(MIN, Math.min(MAX, v));
+  }
+
+  function sizeFor(w0, h0) {
+    var pair = dims();
+    if (!pair) return null;
+    var curW = num(pair[0]) || 1024;
+    var curH = num(pair[1]) || 1024;
+    var area = curW * curH;
+    var ratio = w0 / h0;
+    var w = Math.sqrt(area * ratio);
+    var h = w / ratio;
+    // 先夹到可用区间，再按比例回推另一边，最后对齐 8
+    if (h > MAX) { h = MAX; w = h * ratio; }
+    if (w > MAX) { w = MAX; h = w / ratio; }
+    if (w < MIN) { w = MIN; h = w / ratio; }
+    if (h < MIN) { h = MIN; w = h * ratio; }
+    return { w: snap(w), h: snap(h), pair: pair };
+  }
+
+  function srcOf(slot) {
+    var root = $(slot.rootId);
+    if (!root) return "";
+    var imgs = root.querySelectorAll("img");
+    for (var i = imgs.length - 1; i >= 0; i--) {
+      var s = imgs[i].getAttribute("src") || "";
+      if (!s) continue;
+      if (s.indexOf("data:") === 0 || s.indexOf("blob:") === 0 ||
+          s.indexOf("/file=") === 0 || s.indexOf("http") === 0) return s;
+    }
+    return "";
+  }
+
+  function toast(btn, text) {
+    if (!btn) return;
+    if (!btn.dataset.arkvLabel) btn.dataset.arkvLabel = btn.textContent;
+    btn.textContent = text;
+    clearTimeout(btn.__arkvT);
+    btn.__arkvT = setTimeout(function () {
+      btn.textContent = btn.dataset.arkvLabel;
+    }, 1800);
+  }
+
+  function apply(slot, src, btn) {
+    if (!src) { toast(btn, "槽里还没图"); return false; }
+    var probe = new Image();
+    probe.onload = function () {
+      var got = sizeFor(probe.naturalWidth, probe.naturalHeight);
+      if (!got) { toast(btn, "找不到宽度/高度"); return; }
+      store(got.pair[0], got.w);
+      store(got.pair[1], got.h);
+      toast(btn, "✓ " + got.w + "×" + got.h);
+    };
+    probe.onerror = function () { toast(btn, "读不到图片尺寸"); };
+    probe.src = src;
+    return true;
+  }
+
+  function manual(slot) {
+    apply(slot, srcOf(slot), $(slot.btnId));
+  }
+
+  function autoOn() {
+    var box = $("arkv_fit_auto");
+    if (!box) return false;
+    var inp = box.querySelector("input[type=checkbox]");
+    return !!(inp && inp.checked);
+  }
+
+  // 自动模式：巡检槽里的图片地址，变了就同步一次（手动按钮不受影响）
+  function tick() {
+    for (var i = 0; i < slots.length; i++) {
+      var s = slots[i];
+      var src = srcOf(s);
+      if (src !== s.last) {
+        var first = s.last === null;
+        s.last = src;
+        if (!first && src && autoOn()) apply(s, src, $(s.btnId));
+      }
+    }
+  }
+
+  document.addEventListener("click", function (ev) {
+    var t = ev.target;
+    if (!t || !t.closest) return;
+    for (var i = 0; i < slots.length; i++) {
+      if (t.closest("#" + slots[i].btnId)) { ev.preventDefault(); manual(slots[i]); return; }
+    }
+  }, true);
+
+  // 勾选状态记在 localStorage，刷新后保持
+  try {
+    var saved = localStorage.getItem(STORE);
+    if (saved !== null) {
+      var box = $("arkv_fit_auto");
+      var inp = box && box.querySelector("input[type=checkbox]");
+      if (inp) {
+        inp.checked = saved === "1";
+        inp.dispatchEvent(new Event("change", { bubbles: true }));
+      }
+    }
+  } catch (e) {}
+
+  document.addEventListener("change", function (ev) {
+    var t = ev.target;
+    if (t && t.closest && t.closest("#arkv_fit_auto")) {
+      try { localStorage.setItem(STORE, t.checked ? "1" : "0"); } catch (e) {}
+    }
+  }, true);
+
+  tick();
+  setInterval(tick, 700);
+  if (document.readyState === "loading") {
+    document.addEventListener("DOMContentLoaded", tick, { once: true });
+  }
+})();

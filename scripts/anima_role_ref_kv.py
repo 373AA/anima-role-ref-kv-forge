@@ -965,8 +965,11 @@ class Script(scripts.Script):
             with gr.Row():
                 with gr.Column(min_width=180):
                     ref_image = gr.Image(type="pil", label="① 人像槽（角色流）", height=306,
-                                         interactive=True, elem_classes=["arkv-slot"])
+                                         interactive=True, elem_classes=["arkv-slot"],
+                                         elem_id="arkv_role_image")
                     role_btn = gr.Button("🎨 从图库选人像")
+                    # 纯前端：把槽里图片的宽高比推到上面的「宽度/高度」控件（面积不变）
+                    role_fit = gr.Button("📐 按参考图比例", elem_id="arkv_fit_role")
                     ad_choices = [("自动（按规则选对应模型）", "")] + _list_ad_models()
                     # 视图切换：无模型，放最前，图标短按钮
                     with gr.Row():
@@ -1004,6 +1007,7 @@ class Script(scripts.Script):
                     with gr.Row():
                         pose_btn = gr.Button("🎨 从图库选姿势", scale=1)
                         pose3d_btn = gr.Button("🧍 3D 摆姿势", scale=1)
+                    pose_fit = gr.Button("📐 按参考图比例", elem_id="arkv_fit_pose")
                     # 深度切换：槽里显示哪张，KV 就喂哪张（图库素材自带 depth 时直接读，不跑模型）
                     depth_btn = gr.Button(_DEPTH_LABEL_OFF, elem_id="arkv_pose_depth_btn")
                     depth_bg = gr.Checkbox(
@@ -1019,6 +1023,12 @@ class Script(scripts.Script):
                     )
                     # 前端往这里塞提示条：姿势槽里是外部图时，问一句要不要改用白模
                     gr.HTML("", elem_id="arkv_pose_hint")
+                # 换参考图时自动把宽度/高度改成参考图比例（面积不变）；默认手动点按钮
+            fit_auto = gr.Checkbox(
+                value=False,
+                label="换参考图时自动同步宽度/高度比例（面积不变）",
+                elem_id="arkv_fit_auto",
+            )
             with gr.Row():
                 costume_text = gr.Textbox(
                     label="③ 服装槽（英文关键词 → 进提示词，不进 KV）",
