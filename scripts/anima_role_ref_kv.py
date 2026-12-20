@@ -1339,6 +1339,19 @@ def _watch_nan(p):
         pass
 
 
+def _tokens_for(v):
+    """给定像素边长，算 Anima 注意力实际用的 token 数。
+
+    基础分辨率只按 8 对齐（界面滑条步长 8，如 840x1640）；Anima 的 PatchEmbed
+    会把 latent 用 circular pad 补到 2 的倍数再切 2×2 patch
+    （backend/utils.py pad_to_patch_size），所以 token 数是 ceil((v//8)/2)，
+    不是 v//16。840x1640 → 53x103（5459 token）；用 // 会算成 52x102（5304），
+    和注意力实际 seq 对不上，导致整遍采样「不匹配，本次不注入」。
+    """
+    lat = max(1, int(v) // 8)
+    return max(1, (lat + 1) // 2)
+
+
 def _target_grids(p):
     """本次要注入的 token 网格：(基础分辨率, 高清修复分辨率)。
 
@@ -1346,12 +1359,13 @@ def _target_grids(p):
     参考 K/V 是带 RoPE 位置烘焙出来的，第二遍必须按更大的网格重建，
     否则等于把参考图按基础分辨率的坐标塞进大画布。
 
-    目标尺寸必须照抄 Forge 的 sRound（按 opts.res_step 对齐），
-    否则 1344×1.5=2016 会被我们当成 2016，而 Forge 实际输出 2048，网格对不上。
+    目标尺寸必须照抄 Forge 的 sRound（按 opts.res_step 对齐）和 Anima
+    patch 的补齐规则（见 _tokens_for），否则 1344×1.5=2016 会被我们当成
+    2016（实际 2048），或 840x1640 被算成 52x102（实际 53x103），网格对不上。
     """
     h = int(getattr(p, "height", 0) or 1024)
     w = int(getattr(p, "width", 0) or 1024)
-    grids = [(max(1, h // 16), max(1, w // 16))]
+    grids = [(_tokens_for(h), _tokens_for(w))]
     if getattr(p, "enable_hr", False):
         hx = int(getattr(p, "hr_upscale_to_x", 0) or 0)
         hy = int(getattr(p, "hr_upscale_to_y", 0) or 0)
@@ -1369,7 +1383,7 @@ def _target_grids(p):
                 hy = ry or _round(h * (rx / max(w, 1)))
             else:
                 hx, hy = _round(w * scale), _round(h * scale)
-        g = (max(1, hy // 16), max(1, hx // 16))
+        g = (_tokens_for(hy), _tokens_for(hx))
         if g != grids[0]:
             grids.append(g)
             log(f"检测到高清修复：第二遍 {hx}x{hy} → 网格 {g[0]}x{g[1]}（额外重建一套参考 KV）")
